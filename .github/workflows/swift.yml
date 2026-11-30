@@ -96,7 +96,10 @@ jobs:
     # the action build the package, build the tests, and run them on an
     # emulator (all defaults). All suites are network-free and deterministic,
     # so they're emulator-safe.
-    runs-on: ubuntu-latest
+    # Pinned: the action downloads the swift.org host toolchain for the
+    # runner's Ubuntu release, and there is no 6.3.2 build for ubuntu26.04
+    # (which ubuntu-latest now resolves to).
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6

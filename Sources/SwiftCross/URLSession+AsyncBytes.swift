@@ -170,7 +170,17 @@ private struct SessionTeardown: @unchecked Sendable {
         task.cancel()
         // Breaks URLSession's intentional session↔delegate retain cycle.
         session.finishTasksAndInvalidate()
+        // corelibs-foundation aborts ("_MultiHandle deallocated with non-zero
+        // retain count") when the last reference to a just-invalidated session
+        // drops while its work queue still holds blocks. Keep it alive.
+        RetiredSessions.keep(session)
     }
+}
+
+private enum RetiredSessions {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var sessions: [URLSession] = []
+    static func keep(_ session: URLSession) { lock.withLock { sessions.append(session) } }
 }
 
 /// `URLSessionDataDelegate` that resolves the response as soon as headers

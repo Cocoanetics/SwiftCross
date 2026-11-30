@@ -12,8 +12,8 @@
 //  unchanged (this whole file is compiled out there).
 //
 //  This is a *real* incremental stream, not a buffer-the-whole-body-then-
-//  replay shim: a one-shot `URLSession` with a data delegate forwards each
-//  `didReceive(data:)` chunk into an `AsyncThrowingStream` and resolves the
+//  replay shim: a long-lived companion `URLSession` with a data delegate
+//  forwards each `didReceive(data:)` chunk into an `AsyncThrowingStream` and resolves the
 //  response the moment the headers arrive — so server-sent events and other
 //  long-lived streaming responses progress with the network instead of
 //  waiting for the body to finish.
@@ -124,88 +124,214 @@ extension URLSession {
     private func streamingBytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
         let (chunks, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
 
-        // swift-corelibs URLSession can't attach a delegate to an existing
-        // session (and `URLSession.shared` has none), so we spin up a
-        // one-shot session that inherits this session's configuration. The
-        // session + task are owned by the stream's termination handler and
-        // torn down when the consumer stops reading — whether by reaching
-        // the end or by breaking out of the loop early.
-        let response = try await withCheckedThrowingContinuation {
-            (responseContinuation: CheckedContinuation<URLResponse, Error>) in
-            let delegate = StreamingBytesDelegate(
-                chunkContinuation: continuation,
-                responseContinuation: responseContinuation
-            )
-            // Clamp non-finite / oversized timeouts before they reach
-            // corelibs-foundation's libcurl setup (`configureEasyHandle`),
-            // where `Int(.infinity)` would trap. `configuration` is already a
-            // copy, so mutating it here is safe.
-            let safeConfiguration = configuration
-            safeConfiguration.timeoutIntervalForRequest =
-                URLSession.swiftCrossSafeTimeout(safeConfiguration.timeoutIntervalForRequest)
-            safeConfiguration.timeoutIntervalForResource =
-                URLSession.swiftCrossSafeTimeout(safeConfiguration.timeoutIntervalForResource)
-            let session = URLSession(configuration: safeConfiguration, delegate: delegate, delegateQueue: nil)
-            let task = session.dataTask(with: request)
-            // `URLSessionDataTask` / `URLSession` aren't `Sendable`; box them
-            // so the @Sendable termination handler can own their teardown.
-            let teardown = SessionTeardown(task: task, session: session)
-            continuation.onTermination = { @Sendable _ in teardown.cancel() }
-            task.resume()
+        // swift-corelibs URLSession can't attach a data delegate to an
+        // existing session (task-level delegates never see body chunks, and
+        // `URLSession.shared` has no delegate), so streaming runs on a
+        // companion session that carries this session's configuration and a
+        // delegate that routes callbacks to the right stream. Companions are
+        // long-lived and shared by every caller with an equivalent
+        // configuration -- see `StreamingSessions` for why they are never
+        // created per request and released.
+        let companion = StreamingSessions.companion(for: configuration)
+        let box = TaskBox()
+        return try await withTaskCancellationHandler {
+            let response = try await withCheckedThrowingContinuation {
+                (responseContinuation: CheckedContinuation<URLResponse, Error>) in
+                let task = companion.startStream(
+                    for: request,
+                    chunkContinuation: continuation,
+                    responseContinuation: responseContinuation
+                )
+                box.set(task)
+                // Consumer stopped reading (end of body, early break, or its
+                // Task was cancelled): cancel the transfer. Per-stream state is
+                // dropped when the task reports completion.
+                continuation.onTermination = { @Sendable _ in box.cancel() }
+            }
+            return (AsyncBytes(chunks: chunks), response)
+        } onCancel: {
+            box.cancel()
         }
-
-        return (AsyncBytes(chunks: chunks), response)
     }
 }
 
-/// Owns a one-shot streaming session/task so an `@Sendable` termination
-/// handler can cancel it. `@unchecked Sendable` because the wrapped
-/// Foundation types predate `Sendable` annotations but are safe to cancel
-/// from any thread.
-private struct SessionTeardown: @unchecked Sendable {
-    let task: URLSessionDataTask
-    let session: URLSession
+/// Holds the data task so `@Sendable` cancellation paths can reach it.
+/// `@unchecked Sendable`: access is lock-protected and `URLSessionTask.cancel()`
+/// is safe from any thread.
+private final class TaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    func set(_ task: URLSessionDataTask) {
+        let cancelNow = lock.withLock { () -> Bool in
+            self.task = task
+            return cancelled
+        }
+        if cancelNow { task.cancel() }
+    }
 
     func cancel() {
-        task.cancel()
-        // Breaks URLSession's intentional session↔delegate retain cycle.
-        session.finishTasksAndInvalidate()
-        // corelibs-foundation aborts ("_MultiHandle deallocated with non-zero
-        // retain count") when the last reference to a just-invalidated session
-        // drops while its work queue still holds blocks. Keep it alive.
-        RetiredSessions.keep(session)
+        let task = lock.withLock { () -> URLSessionDataTask? in
+            cancelled = true
+            return self.task
+        }
+        task?.cancel()
     }
 }
 
-private enum RetiredSessions {
+/// The companion sessions that back `bytes(for:)` / `bytes(from:)`.
+///
+/// They are deliberately reused rather than created per request and released:
+/// on swift-corelibs-foundation, deallocating a `URLSession` that still has a
+/// pooled TLS connection aborts the process with "_MultiHandle deallocated
+/// with non-zero retain count". `_MultiHandle.deinit` calls
+/// `curl_multi_cleanup`, libcurl (8.11 and newer) sends the TLS close_notify
+/// for each pooled connection, and the socket callbacks it fires turn the
+/// unretained pointer back into a strong reference to the handle that is
+/// already in `deinit`. See swiftlang/swift-corelibs-foundation#5203 and the
+/// pending fix in #5491. No invalidation call avoids it, because invalidation
+/// does not close pooled connections.
+///
+/// So there is one companion per distinct configuration (in practice one or
+/// two per process), and all per-stream state lives in the router and is
+/// removed when its task completes. Memory is bounded by the number of distinct
+/// configurations and the number of streams in flight, not by how many
+/// requests a process makes. Cookie, credential and cache storages are matched
+/// by identity so streams never share a cookie jar they didn't share before;
+/// a caller that builds a brand-new `.ephemeral` configuration (and with it a
+/// fresh in-memory cookie store) for every request therefore gets a companion
+/// per store, and should keep one configuration instead.
+enum StreamingSessions {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var sessions: [URLSession] = []
-    static func keep(_ session: URLSession) { lock.withLock { sessions.append(session) } }
+    nonisolated(unsafe) private static var companions: [StreamingCompanion] = []
+
+    static func companion(for configuration: URLSessionConfiguration) -> StreamingCompanion {
+        lock.withLock {
+            if let existing = companions.first(where: { $0.matches(configuration) }) {
+                return existing
+            }
+            let created = StreamingCompanion(configuration: configuration)
+            companions.append(created)
+            return created
+        }
+    }
+
+    /// Number of companion sessions and of streams currently in flight.
+    /// Exposed for tests.
+    static var diagnostics: (sessions: Int, inFlightStreams: Int) {
+        let all = lock.withLock { companions }
+        return (all.count, all.reduce(0) { $0 + $1.inFlightCount })
+    }
 }
 
-/// `URLSessionDataDelegate` that resolves the response as soon as headers
-/// arrive and forwards body chunks into an `AsyncThrowingStream`.
-private final class StreamingBytesDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private var responseContinuation: CheckedContinuation<URLResponse, Error>?
-    private let chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation
+/// One long-lived streaming session plus the router that dispatches its
+/// delegate callbacks to per-task streams.
+final class StreamingCompanion: @unchecked Sendable {
+    private let source: URLSessionConfiguration
+    private let session: URLSession
+    private let router: StreamingRouter
 
-    init(
+    init(configuration: URLSessionConfiguration) {
+        // Keep an untouched copy for matching later callers.
+        source = configuration.copy() as! URLSessionConfiguration
+        // Clamp non-finite / oversized timeouts before they reach
+        // corelibs-foundation's libcurl setup (`configureEasyHandle`), where
+        // `Int(.infinity)` would trap.
+        let safe = configuration.copy() as! URLSessionConfiguration
+        safe.timeoutIntervalForRequest = URLSession.swiftCrossSafeTimeout(safe.timeoutIntervalForRequest)
+        safe.timeoutIntervalForResource = URLSession.swiftCrossSafeTimeout(safe.timeoutIntervalForResource)
+        router = StreamingRouter()
+        session = URLSession(configuration: safe, delegate: router, delegateQueue: nil)
+    }
+
+    var inFlightCount: Int { router.count }
+
+    func startStream(
+        for request: URLRequest,
         chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation,
         responseContinuation: CheckedContinuation<URLResponse, Error>
-    ) {
+    ) -> URLSessionDataTask {
+        let task = session.dataTask(with: request)
+        // Register before resuming so no callback can arrive unrouted.
+        router.register(task, StreamState(chunkContinuation: chunkContinuation,
+                                          responseContinuation: responseContinuation))
+        task.resume()
+        return task
+    }
+
+    /// Whether `other` would configure a session the same way as this one.
+    func matches(_ other: URLSessionConfiguration) -> Bool {
+        let a = source, b = other
+        return a.identifier == b.identifier
+            && a.requestCachePolicy == b.requestCachePolicy
+            && a.timeoutIntervalForRequest.bitPattern == b.timeoutIntervalForRequest.bitPattern
+            && a.timeoutIntervalForResource.bitPattern == b.timeoutIntervalForResource.bitPattern
+            && a.networkServiceType == b.networkServiceType
+            && a.allowsCellularAccess == b.allowsCellularAccess
+            && a.isDiscretionary == b.isDiscretionary
+            && a.httpShouldSetCookies == b.httpShouldSetCookies
+            && a.httpCookieAcceptPolicy == b.httpCookieAcceptPolicy
+            && a.httpMaximumConnectionsPerHost == b.httpMaximumConnectionsPerHost
+            && a.httpCookieStorage === b.httpCookieStorage
+            && a.urlCredentialStorage === b.urlCredentialStorage
+            && a.urlCache === b.urlCache
+            && Self.sameClasses(a.protocolClasses, b.protocolClasses)
+            && Self.sameDictionary(a.httpAdditionalHeaders, b.httpAdditionalHeaders)
+            && Self.sameDictionary(a.connectionProxyDictionary, b.connectionProxyDictionary)
+    }
+
+    private static func sameClasses(_ a: [AnyClass]?, _ b: [AnyClass]?) -> Bool {
+        (a ?? []).map(ObjectIdentifier.init) == (b ?? []).map(ObjectIdentifier.init)
+    }
+
+    private static func sameDictionary(_ a: [AnyHashable: Any]?, _ b: [AnyHashable: Any]?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return true
+        case let (a?, b?): return NSDictionary(dictionary: a).isEqual(to: b)
+        default: return false
+        }
+    }
+}
+
+/// Per-stream continuations, owned by the router until the task completes.
+private final class StreamState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var responseContinuation: CheckedContinuation<URLResponse, Error>?
+    let chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation
+
+    init(chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation,
+         responseContinuation: CheckedContinuation<URLResponse, Error>) {
         self.chunkContinuation = chunkContinuation
         self.responseContinuation = responseContinuation
     }
 
     /// Pop the response continuation atomically so "headers arrived" and
     /// "task finished with an error" can't both try to resume it.
-    private func takeResponseContinuation() -> CheckedContinuation<URLResponse, Error>? {
-        lock.lock()
-        defer { lock.unlock() }
-        let continuation = responseContinuation
-        responseContinuation = nil
-        return continuation
+    func takeResponseContinuation() -> CheckedContinuation<URLResponse, Error>? {
+        lock.withLock {
+            let continuation = responseContinuation
+            responseContinuation = nil
+            return continuation
+        }
+    }
+}
+
+/// `URLSessionDataDelegate` for a companion session: resolves each stream's
+/// response as soon as headers arrive, forwards body chunks into its
+/// `AsyncThrowingStream`, and forgets the stream when its task completes.
+private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var streams: [Int: StreamState] = [:]
+
+    var count: Int { lock.withLock { streams.count } }
+
+    func register(_ task: URLSessionTask, _ state: StreamState) {
+        lock.withLock { streams[task.taskIdentifier] = state }
+    }
+
+    private func state(for task: URLSessionTask) -> StreamState? {
+        lock.withLock { streams[task.taskIdentifier] }
     }
 
     func urlSession(
@@ -214,7 +340,7 @@ private final class StreamingBytesDelegate: NSObject, URLSessionDataDelegate, @u
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        takeResponseContinuation()?.resume(returning: response)
+        state(for: dataTask)?.takeResponseContinuation()?.resume(returning: response)
         completionHandler(.allow)
     }
 
@@ -223,7 +349,7 @@ private final class StreamingBytesDelegate: NSObject, URLSessionDataDelegate, @u
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
-        chunkContinuation.yield(data)
+        state(for: dataTask)?.chunkContinuation.yield(data)
     }
 
     func urlSession(
@@ -231,15 +357,16 @@ private final class StreamingBytesDelegate: NSObject, URLSessionDataDelegate, @u
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        guard let state = lock.withLock({ streams.removeValue(forKey: task.taskIdentifier) }) else { return }
         if let error {
-            takeResponseContinuation()?.resume(throwing: error)
-            chunkContinuation.finish(throwing: error)
+            state.takeResponseContinuation()?.resume(throwing: error)
+            state.chunkContinuation.finish(throwing: error)
         } else {
             // Completing without ever delivering headers means the task
             // ended before `didReceive(response:)` fired; surface it as an
             // error so a caller awaiting the response doesn't hang.
-            takeResponseContinuation()?.resume(throwing: URLError(.badServerResponse))
-            chunkContinuation.finish()
+            state.takeResponseContinuation()?.resume(throwing: URLError(.badServerResponse))
+            state.chunkContinuation.finish()
         }
     }
 }

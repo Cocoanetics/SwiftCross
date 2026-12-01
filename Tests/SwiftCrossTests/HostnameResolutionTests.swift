@@ -19,7 +19,7 @@ final class HostnameResolutionTests: XCTestCase {
         // A numeric address avoids depending on the runner's IPv6 localhost
         // entry or a configured IPv6 interface.
         XCTAssertEqual(ProcessInfo.processInfo.resolveAddresses(host: "::1", family: .ipv6), ["::1"])
-        XCTAssertTrue(ProcessInfo.processInfo.resolveAddresses(host: "127.0.0.1", family: .ipv6).isEmpty)
+        XCTAssertTrue(ProcessInfo.processInfo.resolveAddresses(host: "::1", family: .ipv4).isEmpty)
     }
 
     func testInvalidHostnameReturnsNoAddresses() {

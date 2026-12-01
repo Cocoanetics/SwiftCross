@@ -103,6 +103,49 @@ let host = ProcessInfo.processInfo.hostName        // built-in, works everywhere
 let ip   = ProcessInfo.processInfo.localIPAddress  // SwiftCross; nil if no active interface
 ```
 
+### `SystemProcess`
+
+Inspect process IDs, parent/child relationships, names and start dates through
+one API. Uses libproc on macOS, a shared `/proc/<pid>/stat` parser on Linux and
+Android, and Toolhelp32 / `GetProcessTimes` on Windows.
+
+```swift
+let pid = ProcessInfo.processInfo.processIdentifier
+let all = SystemProcess.allProcessIDs()
+let parent = SystemProcess.parentProcessID(of: pid)
+let children = SystemProcess.childProcessIDs(of: pid)
+let name = SystemProcess.name(of: pid)
+let started = SystemProcess.startDate(of: pid)
+```
+
+Inspection is best-effort: processes may exit during a lookup, and OS permissions
+can restrict access. Unavailable information returns `nil` or `[]`. iOS, tvOS,
+watchOS and visionOS return `nil` / `[]` because process inspection is restricted
+on those platforms. Linux / Android names come from the kernel's `comm` field
+and may be truncated.
+
+### `URLSessionTaskTransactionMetrics.remotePortNumber`
+
+Read a transaction's remote port as `Int?` everywhere. Apple Foundation already
+provides an integer; swift-corelibs-foundation provides a string, which this
+property converts. A missing or unparseable port returns `nil`.
+
+```swift
+let port: Int? = transactionMetrics.remotePortNumber
+```
+
+### `ProcessInfo.resolveAddresses(host:family:)`
+
+Resolve a hostname to numeric IPv4 / IPv6 strings with the system resolver
+(`getaddrinfo`, including Winsock on Windows). The synchronous lookup preserves
+the OS's address order and duplicates, and returns `[]` on failure. Choose
+`.any` (the default), `.ipv4` or `.ipv6` without importing platform socket types.
+
+```swift
+let addresses = ProcessInfo.processInfo.resolveAddresses(host: "localhost")
+let ipv4 = ProcessInfo.processInfo.resolveAddresses(host: "localhost", family: .ipv4)
+```
+
 ### `String.Encoding(ianaCharsetName:)`
 
 Resolve an IANA charset label (`"utf-8"`, `"ISO-8859-1"`, `"windows-1252"`,

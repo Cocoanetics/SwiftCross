@@ -110,6 +110,22 @@ jobs:
       - uses: actions/checkout@v6
       - name: Build + test (Android emulator)
         uses: skiptools/swift-android-action@v2
+        # Bound startup/cleanup failures too: the action can hang after an
+        # adb failure before reaching its test-script cleanup.
+        timeout-minutes: 20
         with:
           swift-version: "6.3.2"
           free-disk-space: true
+          # The action's AVD cache key omits the emulator version. Boot from
+          # clean data instead of restoring guest state with a newer emulator.
+          android-emulator-options: -no-window -noaudio -no-boot-anim -no-snapshot -wipe-data
+          android-emulator-boot-timeout: 300
+      - name: Diagnose Android failure
+        if: failure()
+        timeout-minutes: 1
+        run: |
+          free -h
+          df -h
+          sudo dmesg | tail -n 100 || true
+          timeout 10s adb devices -l || true
+          timeout 15s adb -s emulator-5554 logcat -d -b crash || true

@@ -159,6 +159,20 @@ let encoding = String.Encoding(ianaCharsetName: charsetFromHeader) ?? .utf8
 let text = String(data: data, encoding: encoding)
 ```
 
+### `ConstantTime.equals(_:_:)`
+
+Compare a secret (a bearer token, an HMAC, a webhook challenge) with what a
+caller presented. `==` may stop at the first byte that differs, so its running
+time tells an attacker how much of a guess was right. This reads every byte of
+the longer input whatever the bytes are, so the time gives away at most the
+lengths. It takes any two collections of bytes, such as `[UInt8]`, `Data` and
+`String.UTF8View`, without copying them.
+
+```swift
+ConstantTime.equals(presentedToken.utf8, expectedToken.utf8)
+ConstantTime.equals(computedHMAC, signatureBytes)   // e.g. Data and [UInt8]
+```
+
 ## Platform support
 
 | Platform | Status | Notes |

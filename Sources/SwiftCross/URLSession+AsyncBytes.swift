@@ -389,7 +389,7 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
             task.cancel()
             return
         }
-        guard StreamingOrigin(task.currentRequest?.url) != StreamingOrigin(request.url) else {
+        guard StreamingOrigin(response.url) != StreamingOrigin(request.url) else {
             completionHandler(request)
             return
         }

@@ -55,7 +55,7 @@ struct WindowsSessionPoolMeasurement {
                 + " incomplete=\(own.filter { !$0.finished }.count)"
                 + " otherErrors=\(own.filter(\.otherError).count)")
             #expect(own.count == 30, "Incomplete process count")
-            #expect(own.allSatisfy(\.started), "A process never entered the workload")
+            #expect(own.allSatisfy { $0.started }, "A process never entered the workload")
             #expect(own.allSatisfy { $0.crashed || $0.finished }, "A non-crashing process did not finish")
         }
     }

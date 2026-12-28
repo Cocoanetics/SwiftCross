@@ -125,7 +125,10 @@ What Foundation doesn't allow:
 - **Authentication challenges:** they are not passed on. Foundation delivers the
   `401` and its body before it asks, so the caller already has the response when
   the challenge comes. It also stops the process for some answers, such as a
-  credential for digest authentication.
+  credential for digest authentication. Up to Swift 6.3 it never completes a
+  challenged request without a stored credential. SwiftCross therefore ends the
+  request there, and the caller gets the `401`. Without a delegate, Foundation's
+  handling stays as it is.
 
 ### Time limits
 

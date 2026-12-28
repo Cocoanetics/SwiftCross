@@ -331,13 +331,33 @@ struct BytesDelegateTests {
         }
     }
 
-    @Test func challengesAreNotPassedOn() async throws {
+    /// Up to Swift 6.3 Foundation itself would never complete this request.
+    @Test(.timeLimit(.minutes(1))) func challengesAreNotPassedOn() async throws {
         try await repeating {
             let recorder = Recorder.refusing()
             let reply = try await load(session(), URLRequest(url: servers(1)[0].url("/unauthorized")), recorder)
             #expect(reply.status == 401)
             #expect(reply.body == "denied")
             #expect(recorder.others.isEmpty)
+            try await expectOneCompletion(recorder)
+        }
+    }
+
+    /// A second reply would otherwise follow the first in the same body.
+    @Test(.timeLimit(.minutes(1))) func aStoredCredentialIsNotTried() async throws {
+        try await repeating {
+            let server = servers(1)[0]
+            let caller = session()
+            let space = URLProtectionSpace(
+                host: "127.0.0.1", port: Int(server.port), protocol: "http", realm: "test",
+                authenticationMethod: NSURLAuthenticationMethodHTTPBasic)
+            let credential = URLCredential(user: "user", password: "password", persistence: .forSession)
+            caller.configuration.urlCredentialStorage?.setDefaultCredential(credential, for: space)
+            let recorder = Recorder.refusing()
+            let reply = try await load(caller, URLRequest(url: server.url("/unauthorized")), recorder)
+            #expect(reply.status == 401)
+            #expect(reply.body == "denied")
+            #expect(server.paths == ["/unauthorized"])
             try await expectOneCompletion(recorder)
         }
     }

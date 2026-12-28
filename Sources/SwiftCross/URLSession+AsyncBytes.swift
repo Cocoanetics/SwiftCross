@@ -146,8 +146,8 @@ extension URLSession {
     ///
     /// - Apple's version doesn't call `didCompleteWithError`; its last callback
     ///   is `didFinishCollecting`, which FoundationNetworking never sends.
-    /// - Authentication challenges don't reach the delegate. They get the
-    ///   default handling, so a `401` is normally returned as the response.
+    /// - Authentication challenges don't reach the delegate, and no stored
+    ///   credential is tried. The `401` is returned as the response.
     /// - No other delegate method is called.
     /// - Letting go of the returned bytes, or cancelling the Swift task that
     ///   reads them, ends the request too.
@@ -445,6 +445,8 @@ private final class StreamChain: @unchecked Sendable {
     var redirect: Redirect?
     /// The body of a redirect the caller may refuse.
     var redirectBody = Data()
+    /// Set while the current task is cancelled only because it was challenged.
+    var isChallenged = false
 
     enum Redirect {
         case follow(URLRequest)
@@ -728,6 +730,25 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         }
     }
 
+    /// End a request that has a caller to tell with the `401` it has received.
+    ///
+    /// Foundation asks once the `401` and its body have been delivered, too late
+    /// to replace them. Up to Swift 6.3 the default handling then never completes
+    /// a task for which no credential is stored.
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let chain = state(for: task)?.chain, chain.caller != nil else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        chain.isChallenged = true
+        completionHandler(.cancelAuthenticationChallenge, nil)
+    }
+
     /// Give the place back, then end the stream or continue its redirect.
     private func complete(_ state: StreamState, _ chain: StreamChain, task: URLSessionTask, error: Error?) {
         chain.box.clear()
@@ -749,7 +770,7 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
 
         switch redirect {
         case nil:
-            finish(error)
+            finish(chain.isChallenged && !chain.box.isCancelled ? nil : error)
         case .fail(let error)?:
             finish(error)
         case .follow(let request)?:

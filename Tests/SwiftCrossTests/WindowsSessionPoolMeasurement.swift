@@ -60,7 +60,7 @@ struct WindowsSessionPoolMeasurement {
         }
     }
 
-    /// Windows FoundationNetworking internalizes curl. Inspect the loaded DLL,
+    /// Ask the loaded FoundationNetworking DLL for its linked curl version,
     /// not the unrelated curl.exe supplied by the runner's operating system.
     private func reportBundledCurlVersion() throws {
         let module = "FoundationNetworking.dll".withCString(encodedAs: UTF16.self) { GetModuleHandleW($0) }
@@ -69,17 +69,19 @@ struct WindowsSessionPoolMeasurement {
         let length = GetModuleFileNameW(loaded, &path, DWORD(path.count))
         try #require(length > 0 && length < path.count, "Cannot locate loaded FoundationNetworking.dll")
         let url = URL(fileURLWithPath: String(decoding: path.prefix(Int(length)), as: UTF16.self))
-        let binary = String(decoding: try Data(contentsOf: url), as: UTF8.self)
-        let pattern = try NSRegularExpression(pattern: #"libcurl/\d+\.\d+\.\d+"#)
-        let matches = pattern.matches(in: binary, range: NSRange(binary.startIndex..., in: binary))
-        let versions = Set(matches.compactMap { match -> String? in
-            guard let range = Range(match.range, in: binary) else { return nil }
-            return String(binary[range])
-        })
+        let symbol = try #require(GetProcAddress(loaded, "CFURLSessionCurlVersionString"),
+                                  "FoundationNetworking's curl version function is unavailable")
+        // Matches CFURLSessionInterface.h: char *CFURLSessionCurlVersionString(void).
+        // The returned curl-owned string is static storage and must not be freed.
+        typealias CurlVersion = @convention(c) () -> UnsafePointer<CChar>?
+        let getVersion = unsafeBitCast(symbol, to: CurlVersion.self)
+        let pointer = try #require(getVersion(), "curl returned no version string")
+        let version = String(cString: pointer)
         poolReport("FoundationNetworking DLL \(url.path)")
-        poolReport("bundled curl version strings \(versions.sorted())")
-        try #require(versions == ["libcurl/8.9.1"],
-                     "The measured FoundationNetworking binary must identify curl 8.9.1")
+        poolReport("bundled curl runtime version \(version)")
+        let identifier = version.split(separator: " ").first
+        try #require(identifier == "libcurl/8.9.1",
+                     "The measured FoundationNetworking runtime must identify curl 8.9.1")
     }
 
     private func launch(_ setting: String, environment: [String: String]) async throws -> PoolProcessResult {

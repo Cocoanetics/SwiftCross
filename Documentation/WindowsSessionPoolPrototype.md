@@ -54,9 +54,10 @@ There is a 60-second child limit and 22-minute launch budget; an incomplete samp
 must be reported as incomplete rather than extrapolated.
 
 This draft changes only the Windows toolchain selection to Swift 6.4.2. The
-measurement prints curl version strings embedded in the loaded
-FoundationNetworking DLL (which internalizes curl), rather than invoking the
-runner's unrelated curl.exe. It requires the binary to identify libcurl/8.9.1.
+measurement calls CFURLSessionCurlVersionString in the loaded FoundationNetworking
+DLL to print its linked curl version, rather than scanning binary strings or
+invoking the runner's unrelated curl.exe. It requires the runtime to identify
+libcurl/8.9.1.
 Record the actual toolchain, DLL identification and runner image from the job log.
 Do not claim a matching reproduction if these differ. Save the Windows job log
 before cancelling other jobs in a run started solely for this measurement.
@@ -72,3 +73,10 @@ The macOS build and unfiltered suite exercise reservation and credential-filteri
 logic. FoundationNetworking and Windows integration/measurement code are compiled
 out on macOS, so those checks cannot establish Windows compilation or behavior.
 No Windows figures are available before the draft's CI runs.
+
+The version function's signature is declared in the
+[Swift 6.4.2 CFURLSessionInterface header](https://github.com/swiftlang/swift-corelibs-foundation/blob/swift-6.4.2-RELEASE/Sources/_CFURLSessionInterface/include/CFURLSessionInterface.h#L548).
+The initial binary-string scan failed its preflight on Windows, so that run
+launched no measurement children. The same run compiled successfully and passed
+all five Windows pool lifecycle and redirect tests; it provides no crash-rate
+comparison.

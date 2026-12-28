@@ -69,7 +69,7 @@ struct WindowsSessionPoolMeasurement {
         let enumerated = modules.withUnsafeMutableBufferPointer {
             K32EnumProcessModules(GetCurrentProcess(), $0.baseAddress, DWORD(capacity), &needed)
         }
-        guard enumerated != 0, Int(needed) <= capacity else {
+        guard enumerated, Int(needed) <= capacity else {
             Issue.record("Cannot enumerate loaded modules for curl identification")
             return
         }

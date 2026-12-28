@@ -53,12 +53,16 @@ processes, missing starts or unfinished non-crashing children fail the measureme
 There is a 60-second child limit and 22-minute launch budget; an incomplete sample
 must be reported as incomplete rather than extrapolated.
 
-The existing workflow selects Swift 6.3.1. The target observation concerns Swift
-6.4.2/curl 8.9.1: record the actual toolchain and runner image from the job log.
+This draft changes only the Windows toolchain selection to Swift 6.4.2. The
+measurement prints curl version strings embedded in the loaded
+FoundationNetworking DLL (which internalizes curl), rather than invoking the
+runner's unrelated curl.exe. It requires the binary to identify libcurl/8.9.1.
+Record the actual toolchain, DLL identification and runner image from the job log.
 Do not claim a matching reproduction if these differ. Save the Windows job log
 before cancelling other jobs in a run started solely for this measurement.
-Post the results and recommendation to SwiftCross #11 and SwiftMCP #465 after
-the Windows sample finishes. Zero observed crashes would support further
+Post the results and recommendation to SwiftCross #11 after the Windows sample
+finishes. The operator's publication decision limits reporting to SwiftCross;
+do not change SwiftMCP. Zero observed crashes would support further
 investigation; it would not prove the crash fixed, and the pool does not address
 lost replies (SwiftMCP #471).
 

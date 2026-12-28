@@ -4,6 +4,7 @@
 import Foundation
 import FoundationNetworking
 import Testing
+import WinSDK
 @testable import SwiftCross
 
 @Suite("Windows session pool measurement")
@@ -23,6 +24,7 @@ struct WindowsSessionPoolMeasurement {
             poolReport("\(key) \(environment[key] ?? "unknown")")
         }
         poolReport("system \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        try reportBundledCurlVersion()
         let queue = (0..<30).flatMap { index in
             index.isMultiple(of: 2) ? Self.settings : Array(Self.settings.reversed())
         }
@@ -56,6 +58,28 @@ struct WindowsSessionPoolMeasurement {
             #expect(own.allSatisfy(\.started), "A process never entered the workload")
             #expect(own.allSatisfy { $0.crashed || $0.finished }, "A non-crashing process did not finish")
         }
+    }
+
+    /// Windows FoundationNetworking internalizes curl. Inspect the loaded DLL,
+    /// not the unrelated curl.exe supplied by the runner's operating system.
+    private func reportBundledCurlVersion() throws {
+        let module = "FoundationNetworking.dll".withCString(encodedAs: UTF16.self) { GetModuleHandleW($0) }
+        let loaded = try #require(module, "FoundationNetworking.dll is not loaded")
+        var path = [WCHAR](repeating: 0, count: 32768)
+        let length = GetModuleFileNameW(loaded, &path, DWORD(path.count))
+        try #require(length > 0 && length < path.count, "Cannot locate loaded FoundationNetworking.dll")
+        let url = URL(fileURLWithPath: String(decoding: path.prefix(Int(length)), as: UTF16.self))
+        let binary = String(decoding: try Data(contentsOf: url), as: UTF8.self)
+        let pattern = try NSRegularExpression(pattern: #"libcurl/\d+\.\d+\.\d+"#)
+        let matches = pattern.matches(in: binary, range: NSRange(binary.startIndex..., in: binary))
+        let versions = Set(matches.compactMap { match -> String? in
+            guard let range = Range(match.range, in: binary) else { return nil }
+            return String(binary[range])
+        })
+        poolReport("FoundationNetworking DLL \(url.path)")
+        poolReport("bundled curl version strings \(versions.sorted())")
+        try #require(versions == ["libcurl/8.9.1"],
+                     "The measured FoundationNetworking binary must identify curl 8.9.1")
     }
 
     private func launch(_ setting: String, environment: [String: String]) async throws -> PoolProcessResult {

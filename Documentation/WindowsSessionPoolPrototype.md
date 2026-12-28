@@ -24,7 +24,10 @@ a single end-to-end redirect deadline is outside this prototype.
 
 WindowsSessionPoolMeasurement runs automatically in Windows tests. Its child
 launcher and server are adapted from Cocoanetics/SwiftMCP #466, commit 7a7ae93.
-There are 30 independent processes for each of these eight settings:
+The comparison uses 30 independent processes per setting: the retained first
+sample (job 161450212809, ba40e2e) contains 15 each, and this continuation collects
+15 more with the same production code and request workload. Only version
+identification and the parent sample budget/count change. The eight settings are:
 
 | Scenario | Baseline | Pool |
 | --- | --- | --- |
@@ -49,17 +52,19 @@ POOLMEASURE SUMMARY reports crashed processes, processes with timeout error -100
 errors separately. Crashes and lost replies can overlap; crashes truncate the
 observations, so this is not a request-level loss rate. Per-child totals and round
 progress are printed too. Crashes are observations, not test failures; missing
-processes, missing starts or unfinished non-crashing children fail the measurement.
-There is a 60-second child limit and 22-minute launch budget; an incomplete sample
-must be reported as incomplete rather than extrapolated.
+processes, missing starts or unclassified outcomes fail the measurement.
+Parent-enforced timeouts are classified observations and remain separate from
+crashes. There is a 60-second child limit and a 24-minute continuation launch
+budget. The first 22-minute budget yielded only 15 processes per setting; results
+must combine those with the continuation explicitly, not call either a full
+30-process sample by itself.
 
 This draft changes only the Windows toolchain selection to Swift 6.4.2. The
-measurement first tries CFURLSessionCurlVersionString in the loaded
-FoundationNetworking DLL. When Windows internalizes that entry point, it reports
-whether that same DLL contains the exact null-terminated 8.9.1 version literal
-and a libcurl marker. This fallback is explicitly labeled embedded binary
-evidence, not a runtime API result. The runner's unrelated curl.exe is not used.
-An identification mismatch records a test failure but does not prevent sampling.
+measurement enumerates the test process's loaded modules and queries
+CFURLSessionCurlVersionString or curl_version where exported. This handles both
+internalized curl and SDKs that load curl from a separate DLL. The job prints the
+module path and actual runtime result; an identification mismatch records a test
+failure but does not prevent sampling. The runner's curl.exe is not used.
 Record the actual toolchain, DLL identification and runner image from the job log.
 Do not claim a matching reproduction if these differ. Save the Windows job log
 before cancelling other jobs in a run started solely for this measurement.

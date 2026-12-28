@@ -14,7 +14,7 @@ struct WindowsSessionPoolMeasurement {
         ["baseline-\(scenario)", "pool-\(scenario)"]
     }
 
-    @Test("Thirty processes per setting; crashes and lost replies are separate")
+    @Test("Fifteen additional processes per setting; combine with the retained first sample")
     func measure() async throws {
         let environment = ProcessInfo.processInfo.environment
         if let setting = environment[Self.childVariable] {
@@ -25,7 +25,7 @@ struct WindowsSessionPoolMeasurement {
         }
         poolReport("system \(ProcessInfo.processInfo.operatingSystemVersionString)")
         try reportBundledCurlVersion()
-        let queue = (0..<30).flatMap { index in
+        let queue = (0..<15).flatMap { index in
             index.isMultiple(of: 2) ? Self.settings : Array(Self.settings.reversed())
         }
         let start = Date()
@@ -35,7 +35,7 @@ struct WindowsSessionPoolMeasurement {
                 group.addTask {
                     var results: [PoolProcessResult] = []
                     for index in stride(from: worker, to: queue.count, by: 2) {
-                        guard Date().timeIntervalSince(start) < 22 * 60 else { break }
+                        guard Date().timeIntervalSince(start) < 24 * 60 else { break }
                         let setting = queue[index]
                         let result = try await launch(setting, environment: environment)
                         poolReport("process \(index) \(setting) \(result.line)")
@@ -54,44 +54,46 @@ struct WindowsSessionPoolMeasurement {
                 + " timedOut=\(own.filter(\.timedOut).count)"
                 + " incomplete=\(own.filter { !$0.finished }.count)"
                 + " otherErrors=\(own.filter(\.otherError).count)")
-            #expect(own.count == 30, "Incomplete process count")
+            #expect(own.count == 15, "Incomplete process count")
             #expect(own.allSatisfy { $0.started }, "A process never entered the workload")
-            #expect(own.allSatisfy { $0.crashed || $0.finished }, "A non-crashing process did not finish")
+            #expect(own.allSatisfy { $0.crashed || $0.finished || $0.timedOut }, "A process has no classified outcome")
         }
     }
 
-    /// Ask the loaded FoundationNetworking DLL for its linked curl version,
-    /// not the unrelated curl.exe supplied by the runner's operating system.
+    /// Query the curl actually loaded by FoundationNetworking, including SDKs
+    /// that put it in a separate DLL and hide Foundation's C wrapper.
     private func reportBundledCurlVersion() throws {
-        let module = "FoundationNetworking.dll".withCString(encodedAs: UTF16.self) { GetModuleHandleW($0) }
-        let loaded = try #require(module, "FoundationNetworking.dll is not loaded")
-        var path = [WCHAR](repeating: 0, count: 32768)
-        let length = GetModuleFileNameW(loaded, &path, DWORD(path.count))
-        try #require(length > 0 && length < path.count, "Cannot locate loaded FoundationNetworking.dll")
-        let url = URL(fileURLWithPath: String(decoding: path.prefix(Int(length)), as: UTF16.self))
-        poolReport("FoundationNetworking DLL \(url.path)")
-        if let symbol = GetProcAddress(loaded, "CFURLSessionCurlVersionString") {
-            // CFURLSessionInterface.h: char *CFURLSessionCurlVersionString(void).
-            typealias CurlVersion = @convention(c) () -> UnsafePointer<CChar>?
-            let getVersion = unsafeBitCast(symbol, to: CurlVersion.self)
-            if let pointer = getVersion() {
+        var modules = [HMODULE?](repeating: nil, count: 1024)
+        var needed: DWORD = 0
+        let capacity = modules.count * MemoryLayout<HMODULE?>.stride
+        let enumerated = modules.withUnsafeMutableBufferPointer {
+            K32EnumProcessModules(GetCurrentProcess(), $0.baseAddress, DWORD(capacity), &needed)
+        }
+        guard enumerated != 0, Int(needed) <= capacity else {
+            Issue.record("Cannot enumerate loaded modules for curl identification")
+            return
+        }
+        var versions: Set<String> = []
+        for module in modules.prefix(Int(needed) / MemoryLayout<HMODULE?>.stride).compactMap({ $0 }) {
+            var path = [WCHAR](repeating: 0, count: 32768)
+            let length = GetModuleFileNameW(module, &path, DWORD(path.count))
+            let name = String(decoding: path.prefix(Int(length)), as: UTF16.self)
+            if name.lowercased().contains("curl") || name.contains("FoundationNetworking") {
+                poolReport("networking module \(name)")
+            }
+            for entry in ["CFURLSessionCurlVersionString", "curl_version"] {
+                guard let symbol = GetProcAddress(module, entry) else { continue }
+                // Both APIs return a static curl-owned string: char *(void).
+                typealias CurlVersion = @convention(c) () -> UnsafePointer<CChar>?
+                let getVersion = unsafeBitCast(symbol, to: CurlVersion.self)
+                guard let pointer = getVersion() else { continue }
                 let version = String(cString: pointer)
-                poolReport("bundled curl runtime version \(version)")
-                let identifier = version.split(separator: " ").first
-                #expect(identifier == "libcurl/8.9.1", "Unexpected linked curl version")
-                return
+                poolReport("bundled curl runtime version \(version) via \(name):\(entry)")
+                versions.insert(version)
             }
         }
-        // The Windows DLL can internalize the C entry points. curl_version_info
-        // still needs its null-terminated LIBCURL_VERSION literal; unlike the
-        // assembled curl_version() output, that literal exists in the image.
-        let binary = try Data(contentsOf: url)
-        let hasVersion = binary.range(of: Data("8.9.1\0".utf8)) != nil
-        let hasCurl = binary.range(of: Data("libcurl".utf8)) != nil
-        poolReport("curl version evidence: embedded 8.9.1 literal=\(hasVersion), libcurl marker=\(hasCurl); runtime entry point unavailable")
-        // Record an identification failure, but still collect all samples so
-        // that version reporting cannot discard the requested comparison.
-        #expect(hasVersion && hasCurl, "Loaded DLL did not identify expected curl 8.9.1")
+        let identifiers = Set(versions.compactMap { $0.split(separator: " ").first.map(String.init) })
+        #expect(identifiers == ["libcurl/8.9.1"], "Unexpected or unidentified linked curl version")
     }
 
     private func launch(_ setting: String, environment: [String: String]) async throws -> PoolProcessResult {

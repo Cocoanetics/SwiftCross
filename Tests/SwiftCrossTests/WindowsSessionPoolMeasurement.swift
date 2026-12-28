@@ -1,6 +1,8 @@
 // Compares crashes and lost replies between the pool and today's path, each
 // workload in its own process. Off unless SWIFTCROSS_POOL_MEASURE names a
-// setting (one, five, redirect, open, close), as it takes about 20 minutes.
+// setting (one, five, redirect, open, close, refuse, early), as it takes about
+// 20 minutes. In the last two the caller has a delegate, and today's path is
+// Foundation itself with that delegate.
 // Process handling adapted from SwiftMCP #466, commit 7a7ae93.
 #if os(Windows) && compiler(<6.5)
 import Foundation
@@ -13,10 +15,11 @@ private let setting = ProcessInfo.processInfo.environment["SWIFTCROSS_POOL_MEASU
 @Suite("Windows session pool measurement", .enabled(if: setting?.isEmpty == false))
 struct WindowsSessionPoolMeasurement {
     private static let childVariable = "SWIFTCROSS_POOL_MEASURE_CHILD"
-    private static let processesPerSide = 30
+    private static let processesPerSide = Int(
+        ProcessInfo.processInfo.environment["SWIFTCROSS_POOL_MEASURE_PROCESSES"] ?? "") ?? 30
     private static let processLimit: TimeInterval = 90
 
-    @Test("Thirty processes per side")
+    @Test("Pool against today's path")
     func measure() async throws {
         let setting = try #require(setting)
         try #require(PoolWorkload.settings.contains(setting), "Unknown setting \(setting)")
@@ -98,7 +101,7 @@ struct WindowsSessionPoolMeasurement {
 
     private func runChild(_ setting: String, pooled: Bool) async -> Never {
         report("started")
-        let servers = (0..<5).map { _ in WindowsPoolHTTPServer() }
+        let servers = (0..<5).map { _ in TestHTTPServer() }
         for (index, server) in servers.enumerated() { server.redirectPort = servers[(index + 1) % 5].port }
         servers.forEach { $0.start() }
         let workload = PoolWorkload(setting: setting, pooled: pooled, servers: servers)
@@ -164,17 +167,19 @@ private struct Counts: Sendable {
 }
 
 private final class PoolWorkload: @unchecked Sendable {
-    static let settings = ["one", "five", "redirect", "open", "close"]
+    static let settings = ["one", "five", "redirect", "open", "close", "refuse", "early"]
 
     let rounds: Int
     private let setting: String
     private let pooled: Bool
-    private let servers: [WindowsPoolHTTPServer]
+    private let servers: [TestHTTPServer]
     private let sessions: [URLSession]
+    /// Today's path for "refuse" and "early".
+    private let plainClients: [ObjectIdentifier: PlainClient]
     private let lock = NSLock()
     private var counts = Counts()
 
-    init(setting: String, pooled: Bool, servers: [WindowsPoolHTTPServer]) {
+    init(setting: String, pooled: Bool, servers: [TestHTTPServer]) {
         self.setting = setting
         self.pooled = pooled
         self.servers = servers
@@ -186,6 +191,10 @@ private final class PoolWorkload: @unchecked Sendable {
             configuration.httpMaximumConnectionsPerHost = 0
             return URLSession(configuration: configuration)
         }
+        let delegated = !pooled && ["refuse", "early"].contains(setting)
+        plainClients = Dictionary(uniqueKeysWithValues: (delegated ? sessions : []).map {
+            (ObjectIdentifier($0), PlainClient($0.configuration))
+        })
         if setting == "close" {
             StreamingSessions.pool.limits = .init(maximumIdle: 0, idleLifetime: 0.25, quietPeriod: 0.25)
         }
@@ -206,8 +215,25 @@ private final class PoolWorkload: @unchecked Sendable {
     private func stream(_ session: URLSession, _ url: URL) async throws -> URLSession.AsyncBytes {
         let request = URLRequest(url: url)
         return pooled
-            ? try await session.pooledStreamingBytes(for: request).0
+            ? try await session.chainedStreamingBytes(for: request).0
             : try await session.unpooledStreamingBytes(for: request).0
+    }
+
+    /// Returns once the task has completed, as the caller's delegate sees it.
+    private func delegatedReply(_ session: URLSession, _ url: URL, limit: Int?) async throws -> DelegatedReply {
+        if let plain = plainClients[ObjectIdentifier(session)] { return try await plain.reply(url, limit: limit) }
+        let delegate = RefusingDelegate()
+        let (bytes, response) = try await session.bytes(from: url, delegate: delegate)
+        var body = Data()
+        if limit != 0 {
+            for try await byte in bytes {
+                body.append(byte)
+                if body.count == limit { break }
+            }
+        }
+        bytes.task.cancel()
+        for await _ in delegate.completion {}
+        return DelegatedReply(status: (response as? HTTPURLResponse)?.statusCode, body: body)
     }
 
     private func work(_ session: URLSession) async {
@@ -243,19 +269,121 @@ private final class PoolWorkload: @unchecked Sendable {
         // connections are among those closed.
         let serverCount = ["one": 1, "open": 1, "close": 2][setting] ?? servers.count
         let server = servers[index % serverCount]
-        let url = server.url(setting == "redirect" ? "/redirect302/body" : "/body")
+        let paths = ["redirect": "/redirect302/body", "refuse": "/redirect302/body", "early": "/stream"]
+        let url = server.url(paths[setting] ?? "/body")
         lock.withLock { counts.attempted += 1 }
         do {
-            var body = Data()
-            for try await byte in try await stream(session, url) { body.append(byte) }
-            let answered = body == Data("ok".utf8)
-            if !answered { report("wrong reply \(body.count)") }
+            let answered: Bool
+            switch setting {
+            case "refuse":
+                let reply = try await delegatedReply(session, url, limit: nil)
+                answered = reply == DelegatedReply(status: 302, body: Data("moved".utf8))
+            case "early":
+                // Half of them end after the headers, half within the body.
+                let limit = index.isMultiple(of: 2) ? 0 : 5
+                let reply = try await delegatedReply(session, url, limit: limit)
+                answered = reply == DelegatedReply(status: 200, body: Data("ok\nok\n".utf8.prefix(limit)))
+            default:
+                var body = Data()
+                for try await byte in try await stream(session, url) { body.append(byte) }
+                answered = body == Data("ok".utf8)
+            }
+            if !answered { report("wrong reply") }
             lock.withLock { if answered { counts.answered += 1 } else { counts.other += 1 } }
         } catch {
             let code = (error as NSError).code
             let lost = code == URLError.timedOut.rawValue
             if !lost { report("error \(code)") }
             lock.withLock { if lost { counts.lost += 1 } else { counts.other += 1 } }
+        }
+    }
+}
+
+private struct DelegatedReply: Equatable, Sendable {
+    var status: Int?
+    var body = Data()
+}
+
+private final class RefusingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    /// Ends when the task has completed.
+    let completion: AsyncStream<Never>
+    private let continuation: AsyncStream<Never>.Continuation
+
+    override init() { (completion, continuation) = AsyncStream.makeStream() }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) { completionHandler(nil) }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        continuation.finish()
+    }
+}
+
+/// The same requests as data tasks of one plain session with a delegate.
+private final class PlainClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct Pending {
+        let limit: Int?
+        var reply = DelegatedReply()
+        var isEnded = false
+        let continuation: CheckedContinuation<DelegatedReply, Error>
+    }
+
+    private let lock = NSLock()
+    private var pending: [Int: Pending] = [:]
+    private var session: URLSession!
+
+    init(_ configuration: URLSessionConfiguration) {
+        super.init()
+        session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }
+
+    func reply(_ url: URL, limit: Int?) async throws -> DelegatedReply {
+        try await withCheckedThrowingContinuation { continuation in
+            let task = session.dataTask(with: url)
+            lock.withLock { pending[task.taskIdentifier] = Pending(limit: limit, continuation: continuation) }
+            task.resume()
+        }
+    }
+
+    private func update(_ task: URLSessionTask, _ change: (inout DelegatedReply) -> Void) {
+        let ends = lock.withLock { () -> Bool in
+            guard var entry = pending[task.taskIdentifier], !entry.isEnded else { return false }
+            change(&entry.reply)
+            if let limit = entry.limit, entry.reply.body.count >= limit {
+                entry.reply.body = entry.reply.body.prefix(limit)
+                entry.isEnded = true
+            }
+            pending[task.taskIdentifier] = entry
+            return entry.isEnded
+        }
+        if ends { task.cancel() }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) { completionHandler(nil) }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        update(dataTask) { $0.status = (response as? HTTPURLResponse)?.statusCode }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        update(dataTask) { $0.body.append(data) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let entry = lock.withLock({ pending.removeValue(forKey: task.taskIdentifier) }) else { return }
+        if let error, !entry.isEnded {
+            entry.continuation.resume(throwing: error)
+        } else {
+            entry.continuation.resume(returning: entry.reply)
         }
     }
 }

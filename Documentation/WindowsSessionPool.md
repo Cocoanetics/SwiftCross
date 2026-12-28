@@ -4,6 +4,7 @@ On Windows with Swift 6.1 to 6.4, `URLSession.bytes(for:)` and `bytes(from:)`
 spread their requests over several sessions with at most four running transfers
 each. This avoids a crash in `dispatch.dll` ([SwiftMCP #465]). Other platforms and
 later Swift versions don't use the pool, and there is no public API for it.
+Requests with a delegate, `bytes(for:delegate:)`, use it too.
 
 ## When to remove it
 
@@ -24,7 +25,9 @@ supports. **curl 8.10.0** fixes the crash.
   configuration, as every other platform does.
 
 To remove it, make `streamingBytes(for:)` in `URLSession+AsyncBytes.swift` call
-`unpooledStreamingBytes(for:)` everywhere. Then delete the
+`unpooledStreamingBytes(for:)` everywhere for requests without a delegate, as it
+does on Linux. `StreamChain` and `StreamingRedirect.swift` stay, because requests
+with a delegate need them on every platform. Then delete the
 `#if os(Windows) && compiler(<6.5)` blocks in that file,
 `StreamingSessionPool.swift` and the pool's tests.
 
@@ -99,6 +102,34 @@ for a `POST` without a content type, Foundation's `HTTPURLProtocol.swift` adds
 the literal `Content-Type:application/x-www-form-urlencoded`, while the pool sets
 it as a normal header, which the same file writes with a space after the colon.
 
+### Requests with a delegate
+
+The caller's delegate decides about every redirect, also within an origin. This
+works the same with and without the pool:
+
+- Foundation is told at once not to follow. That ends the task and gives its
+  place back.
+- The caller is asked on its own session's delegate queue and may answer at any
+  time. No place is taken while the request waits.
+- If the caller follows, the request continues as a new task, as described
+  above. If it refuses, it gets the redirect's response and body.
+
+Foundation can't be left waiting for the caller: it stops the process when a
+redirect is answered after the task was cancelled or reached its time limit.
+
+What Foundation doesn't allow:
+
+- **Ending at a redirect's headers:** Foundation 6.4.2 reports a redirect only
+  after its body has arrived, and keeps that body in memory. Cancelling the Swift
+  task still ends the request.
+- **Authentication challenges:** they are not passed on. Foundation delivers the
+  `401` and its body before it asks, so the caller already has the response when
+  the challenge comes. It also stops the process for some answers, such as a
+  credential for digest authentication. Up to Swift 6.3 it never completes a
+  challenged request without a stored credential. SwiftCross therefore ends the
+  request there, and the caller gets the `401`. Without a delegate, Foundation's
+  handling stays as it is.
+
 ### Time limits
 
 A redirect restarts no overall time limit, because there is none: Foundation
@@ -139,8 +170,14 @@ configuration, in 30 processes per side and setting. It is off unless
 | `redirect` | the same, each redirected to another of the five |
 | `open` | 6 bursts beside four open streams per session |
 | `close` | 20 bursts to two servers, all sessions closed after each |
+| `refuse` | 60 bursts over five servers, the caller's delegate refuses each redirect |
+| `early` | 60 bursts over five servers, half end after the headers, half after 5 bytes |
 
-Swift 6.4.2, curl 8.9.1, `windows-2025-vs2026` image 20261213.340.1, 2026-12-28,
+In `refuse` and `early` the other side is Foundation itself: data tasks of one
+plain session with a delegate. `SWIFTCROSS_POOL_MEASURE_PROCESSES` changes the
+number of processes per side, to split a measurement over several jobs.
+
+First five settings: Swift 6.4.2, curl 8.9.1, `windows-2025-vs2026` image 20261213.340.1, 2026-12-28,
 [run 52224810753]:
 
 | Setting | Crashed, one session | Crashed, pool | Lost replies, one session | Lost replies, pool |
@@ -159,10 +196,24 @@ Swift 6.4.2, curl 8.9.1, `windows-2025-vs2026` image 20261213.340.1, 2026-12-28,
   limits and closed up to 211 sessions per process.
 - The most sessions open at once were 80 per process, in `redirect`.
 
+Requests with a delegate, 90 processes per side in six jobs per setting, same
+toolchain, image and day, [run 52289273770]:
+
+| Setting | Crashed, Foundation | Crashed, pool | Lost replies, Foundation | Lost replies, pool |
+| --- | ---: | ---: | ---: | ---: |
+| `refuse` | 49 of 90 | 0 of 90 | 227 of 196,800 (0.12 %) | 610 of 432,000 (0.14 %) |
+| `early` | 0 of 90 | 0 of 90 | 0 of 432,000 | 0 of 432,000 |
+
+Every pool process finished without another error and gave back every place.
+
 What the figures don't show:
 
 - **Crash rate:** no crash in 30 processes still allows a true rate of up to
   about 10 % per setting.
+- **`refuse`:** no crash in 90 processes still allows a true rate of up to about
+  3 %.
+- **`early`:** Foundation alone didn't crash either. This shows that ending early
+  does no harm in the pool, not that the pool prevents a crash there.
 - **`one`:** only 1 of 30 processes crashed without the pool, against 22 of 30 in
   the prototype's measurement. The cause is not known, so this setting says
   little about the pool this time.
@@ -171,6 +222,7 @@ What the figures don't show:
 - **TLS:** the test server speaks plain HTTP. Closing sessions with TLS
   connections was not measured.
 
+[run 52289273770]: https://github.com/Cocoanetics/SwiftCross/actions/runs/52289273770
 [run 52224810753]: https://github.com/Cocoanetics/SwiftCross/actions/runs/52224810753
 [SwiftMCP #465]: https://github.com/Cocoanetics/SwiftMCP/issues/465
 [SwiftMCP #471]: https://github.com/Cocoanetics/SwiftMCP/issues/471

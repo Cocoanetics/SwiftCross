@@ -33,6 +33,23 @@ extension URLSession {
 
         let chunks: AsyncThrowingStream<Data, Error>
 
+        /// Stands in for the data task of Apple's `AsyncBytes.task`, so that
+        /// `bytes.task.cancel()` ends the request on every platform. It has
+        /// nothing else of a task.
+        public let task: TaskHandle
+
+        public struct TaskHandle: Sendable {
+            let onCancel: @Sendable () -> Void
+
+            /// End the request. Reading on then throws `URLError.cancelled`.
+            public func cancel() { onCancel() }
+        }
+
+        init(chunks: AsyncThrowingStream<Data, Error>, onCancel: @escaping @Sendable () -> Void = {}) {
+            self.chunks = chunks
+            task = TaskHandle(onCancel: onCancel)
+        }
+
         public struct AsyncIterator: AsyncIteratorProtocol {
             var chunkIterator: AsyncThrowingStream<Data, Error>.AsyncIterator
             var current: Data = Data()
@@ -94,7 +111,8 @@ extension URLSession {
         }
     }
 
-    /// Cross-platform port of Apple's `URLSession.bytes(for:delegate:)`.
+    /// Cross-platform port of Apple's `URLSession.bytes(for:)`. A delegate on
+    /// this session is not asked; see `bytes(for:delegate:)`.
     ///
     /// On Windows with Swift 6.1 to 6.4, concurrent requests to a server are
     /// spread over several sessions, and the configuration's
@@ -104,9 +122,56 @@ extension URLSession {
         try await streamingBytes(for: request)
     }
 
-    /// Cross-platform port of Apple's `URLSession.bytes(from:delegate:)`.
+    /// Cross-platform port of Apple's `URLSession.bytes(from:)`.
     public func bytes(from url: URL) async throws -> (AsyncBytes, URLResponse) {
         try await streamingBytes(for: URLRequest(url: url))
+    }
+
+    /// Cross-platform port of Apple's `URLSession.bytes(for:delegate:)`.
+    ///
+    /// The delegate gets two callbacks, on this session's `delegateQueue` and
+    /// with this session as their session:
+    ///
+    /// - `willPerformHTTPRedirection`, for every redirect. Answering `nil`
+    ///   makes the redirect itself the response. The answer may come at any
+    ///   time; until then only cancelling ends the wait.
+    /// - `didCompleteWithError`, exactly once and last, when Foundation is done
+    ///   with the request. After a cancellation that is later than the end of
+    ///   the stream.
+    ///
+    /// To end a request early, call `bytes.task.cancel()`, or cancel the Swift
+    /// task while it awaits the response.
+    ///
+    /// Different from Apple platforms:
+    ///
+    /// - Apple's version doesn't call `didCompleteWithError`; its last callback
+    ///   is `didFinishCollecting`, which FoundationNetworking never sends.
+    /// - Authentication challenges don't reach the delegate, and no stored
+    ///   credential is tried. The `401` is returned as the response.
+    /// - No other delegate method is called.
+    /// - Letting go of the returned bytes, or cancelling the Swift task that
+    ///   reads them, ends the request too.
+    /// - Without a delegate, a delegate on this session is not asked instead.
+    ///   Pass that one here.
+    /// - Each redirect continues in a new `URLSessionTask`. Don't tell requests
+    ///   apart by `taskIdentifier`, which can repeat, and don't cancel through
+    ///   the task passed to `willPerformHTTPRedirection`, which has ended.
+    /// - A redirect is followed without a body, as FoundationNetworking does,
+    ///   and only to `http` and `https`.
+    /// - The delegate is asked, and a refused redirect returned, once the
+    ///   redirect's own body has arrived completely.
+    public func bytes(
+        for request: URLRequest, delegate: (any URLSessionTaskDelegate)?
+    ) async throws -> (AsyncBytes, URLResponse) {
+        try await streamingBytes(for: request, delegate: delegate)
+    }
+
+    /// Cross-platform port of Apple's `URLSession.bytes(from:delegate:)`. See
+    /// `bytes(for:delegate:)` for what the delegate is asked.
+    public func bytes(
+        from url: URL, delegate: (any URLSessionTaskDelegate)?
+    ) async throws -> (AsyncBytes, URLResponse) {
+        try await streamingBytes(for: URLRequest(url: url), delegate: delegate)
     }
 
     /// Replace only the URLSession timeouts that swift-corelibs-foundation
@@ -126,35 +191,41 @@ extension URLSession {
         return (timeout.isFinite && timeout <= maxSafe) ? timeout : maxSafe
     }
 
-    private func streamingBytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
+    private func streamingBytes(
+        for request: URLRequest, delegate: (any URLSessionTaskDelegate)? = nil
+    ) async throws -> (AsyncBytes, URLResponse) {
         #if os(Windows) && compiler(<6.5)
         // Swift 6.1 to 6.4 bundle curl 8.9.1, whose crash the pool avoids. curl
         // 8.10.0 fixes it (curl/curl@a58b50f), and the Swift 6.5 branch pins
         // 8.20.0, so later toolchains don't use the pool. REMOVE THE POOL when
         // Swift 6.5 is the oldest supported Windows toolchain.
         // See Documentation/WindowsSessionPool.md.
-        return try await pooledStreamingBytes(for: request)
+        return try await chainedStreamingBytes(for: request, delegate: delegate)
         #else
-        return try await unpooledStreamingBytes(for: request)
+        guard let delegate else { return try await unpooledStreamingBytes(for: request) }
+        return try await chainedStreamingBytes(for: request, delegate: delegate)
         #endif
     }
 
-    #if os(Windows) && compiler(<6.5)
-    /// Stream through a session with at most four running transfers.
-    func pooledStreamingBytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
+    /// Stream through a chain of tasks: a redirect can end one and continue in
+    /// the next. Where the pool is used, each has a place in it.
+    func chainedStreamingBytes(
+        for request: URLRequest, delegate: (any URLSessionTaskDelegate)? = nil
+    ) async throws -> (AsyncBytes, URLResponse) {
         let source = configuration
+        let caller = delegate.map { StreamCaller(session: self, delegate: $0) }
         return try await streamingBytes { chunkContinuation, responseContinuation, box in
-            StreamingSessions.startPooled(request, state: StreamState(
+            StreamingSessions.startChained(request, state: StreamState(
                 chunkContinuation: chunkContinuation,
                 responseContinuation: responseContinuation,
-                pooled: PooledStream(configuration: source, box: box)
+                chain: StreamChain(configuration: source, box: box, caller: caller)
             ))
         }
     }
-    #endif
 
-    /// Stream through the one companion session for this configuration. Where
-    /// the pool is used, only tests do so, to compare the two.
+    /// Stream through the one companion session for this configuration,
+    /// leaving redirects to Foundation. Where the pool is used, only tests do
+    /// so, to compare the two.
     func unpooledStreamingBytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
         // swift-corelibs URLSession can't attach a data delegate to an
         // existing session (task-level delegates never see body chunks, and
@@ -192,7 +263,7 @@ extension URLSession {
                 // dropped when the task reports completion.
                 continuation.onTermination = { @Sendable _ in box.cancel() }
             }
-            return (AsyncBytes(chunks: chunks), response)
+            return (AsyncBytes(chunks: chunks, onCancel: { box.cancel() }), response)
         } onCancel: {
             box.cancel()
         }
@@ -206,24 +277,37 @@ private final class TaskBox: @unchecked Sendable {
     private let lock = NSLock()
     private var task: URLSessionDataTask?
     private var cancelled = false
+    /// The caller's decision that the request waits for while it has no task.
+    private var decision: RedirectDecision?
 
     func set(_ task: URLSessionDataTask) {
         let cancelNow = lock.withLock { () -> Bool in
             self.task = task
+            decision = nil
             return cancelled
         }
         if cancelNow { task.cancel() }
     }
 
     func cancel() {
-        let task = lock.withLock { () -> URLSessionDataTask? in
+        let (task, decision) = lock.withLock { () -> (URLSessionDataTask?, RedirectDecision?) in
             cancelled = true
-            return self.task
+            defer { self.decision = nil }
+            return (self.task, self.decision)
         }
         task?.cancel()
+        decision?.decide(.cancel)
     }
 
-    #if os(Windows) && compiler(<6.5)
+    /// Let `cancel()` decide as well, also one that already happened.
+    func wait(for decision: RedirectDecision) {
+        let cancelNow = lock.withLock { () -> Bool in
+            if !cancelled { self.decision = decision }
+            return cancelled
+        }
+        if cancelNow { decision.decide(.cancel) }
+    }
+
     var isCancelled: Bool { lock.withLock { cancelled } }
 
     /// Forget the completed task, so that a stream the caller still holds
@@ -248,7 +332,6 @@ private final class TaskBox: @unchecked Sendable {
             return true
         }
     }
-    #endif
 }
 
 /// The companion sessions that back `bytes(for:)` / `bytes(from:)`.
@@ -315,53 +398,127 @@ enum StreamingSessions {
         }
     )
 
-    /// Start a request, or the next hop of a redirected one, in the pool.
-    fileprivate static func startPooled(_ request: URLRequest, state: StreamState) {
-        guard let stream = state.pooled else { return }
-        guard !stream.box.isCancelled else {
+    #endif
+
+    /// Start a request, or the next hop of a redirected one.
+    fileprivate static func startChained(_ request: URLRequest, state: StreamState) {
+        guard let chain = state.chain else { return }
+        // A caller's delegate is told about the completion of a task. For it a
+        // cancelled one is started too, which ends without sending anything.
+        guard chain.caller != nil || !chain.box.isCancelled else {
             // No task yet, so no place was taken.
             state.finish(throwing: URLError(.cancelled))
             return
         }
         let origin = StreamingOrigin(request.url)
-        let configuration = stream.configuration
+        let configuration = chain.configuration
+        chain.origin = origin
+        #if os(Windows) && compiler(<6.5)
         let lease = pool.lease(
             matching: { $0.origin == origin && $0.matches(configuration) },
             create: { StreamingCompanion(configuration: configuration, origin: origin) }
         )
-        stream.origin = origin
-        stream.lease = lease
-        lease.resource.startPooledStream(for: request, state: state, box: stream.box)
+        chain.lease = lease
+        let companion = lease.resource
+        #else
+        let companion = companion(for: configuration)
+        #endif
+        companion.startChainedStream(for: request, state: state, box: chain.box, isHTTP: origin.isHTTP)
     }
-    #endif
 }
 
-#if os(Windows) && compiler(<6.5)
-/// What a pooled request carries from session to session.
+/// What a request carries from task to task.
 ///
 /// `@unchecked Sendable`: only the starter and then the delegate queue of the
 /// session running the current task use it, never two at a time.
-private final class PooledStream: @unchecked Sendable {
+private final class StreamChain: @unchecked Sendable {
     let box: TaskBox
+    let caller: StreamCaller?
     var configuration: URLSessionConfiguration
     var origin: StreamingOrigin?
+    #if os(Windows) && compiler(<6.5)
     var lease: StreamingSessions.Pool.Lease?
+    #endif
     var redirectCount = 0
     var redirects = StreamingRedirect()
     /// Set while the current task ends only to be continued or failed.
     var redirect: Redirect?
+    /// The body of a redirect the caller may refuse.
+    var redirectBody = Data()
+    /// Set while the current task is cancelled only because it was challenged.
+    var isChallenged = false
 
     enum Redirect {
         case follow(URLRequest)
         case fail(URLError)
+        case ask(RedirectDecision, HTTPURLResponse)
     }
 
-    init(configuration: URLSessionConfiguration, box: TaskBox) {
+    init(configuration: URLSessionConfiguration, box: TaskBox, caller: StreamCaller?) {
         self.configuration = configuration
         self.box = box
+        self.caller = caller
     }
 }
-#endif
+
+/// The caller's session and delegate. The delegate sees its own session and
+/// runs on that session's queue, so callbacks of requests that run in different
+/// companion sessions still come one at a time.
+private struct StreamCaller: Sendable {
+    let session: URLSession
+    let delegate: any URLSessionTaskDelegate
+
+    func ask(
+        about request: URLRequest, response: HTTPURLResponse, task: URLSessionTask, decision: RedirectDecision
+    ) {
+        session.delegateQueue.addOperation { [self] in
+            delegate.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request) {
+                decision.decide($0.map { .follow($0) } ?? .refuse)
+            }
+        }
+    }
+
+    func didComplete(_ task: URLSessionTask, error: (any Error)?) {
+        session.delegateQueue.addOperation { [self] in
+            delegate.urlSession(session, task: task, didCompleteWithError: error)
+        }
+    }
+}
+
+/// Brings together a redirect's decision and the end of the redirected task,
+/// in whichever order they come. The first decision counts.
+///
+/// Foundation itself never waits for the caller: it traps when a redirect is
+/// answered after the task was cancelled or timed out.
+private final class RedirectDecision: @unchecked Sendable {
+    enum Outcome: Sendable {
+        case follow(URLRequest)
+        case refuse
+        case cancel
+    }
+
+    private let lock = NSLock()
+    private var outcome: Outcome?
+    private var action: (@Sendable (Outcome) -> Void)?
+
+    func decide(_ outcome: Outcome) {
+        let action = lock.withLock { () -> (@Sendable (Outcome) -> Void)? in
+            guard self.outcome == nil else { return nil }
+            self.outcome = outcome
+            defer { self.action = nil }
+            return self.action
+        }
+        action?(outcome)
+    }
+
+    func whenDecided(_ action: @escaping @Sendable (Outcome) -> Void) {
+        let outcome = lock.withLock { () -> Outcome? in
+            if self.outcome == nil { self.action = action }
+            return self.outcome
+        }
+        if let outcome { action(outcome) }
+    }
+}
 
 /// One long-lived streaming session plus the router that dispatches its
 /// delegate callbacks to per-task streams.
@@ -401,10 +558,18 @@ final class StreamingCompanion: @unchecked Sendable {
         return task
     }
 
-    #if os(Windows) && compiler(<6.5)
-    fileprivate func startPooledStream(for request: URLRequest, state: StreamState, box: TaskBox) {
+    fileprivate func startChainedStream(
+        for request: URLRequest, state: StreamState, box: TaskBox, isHTTP: Bool
+    ) {
         let task = session.dataTask(with: request)
         router.register(task, state)
+        guard isHTTP else {
+            // Foundation never completes a task with an unsupported URL that is
+            // cancelled before it runs.
+            task.resume()
+            box.set(task)
+            return
+        }
         // Before resuming, so that a redirect finds the task in the box. If the
         // stream was cancelled meanwhile, this cancels the task, which then
         // completes and gives its place back like any other.
@@ -412,6 +577,7 @@ final class StreamingCompanion: @unchecked Sendable {
         task.resume()
     }
 
+    #if os(Windows) && compiler(<6.5)
     /// Close the session, which must have no tasks.
     func close(completion: @escaping @Sendable () -> Void) {
         router.setInvalidationHandler(completion)
@@ -458,25 +624,16 @@ private final class StreamState: @unchecked Sendable {
     private let lock = NSLock()
     private var responseContinuation: CheckedContinuation<URLResponse, Error>?
     let chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation
-    #if os(Windows) && compiler(<6.5)
-    /// Nil for a stream outside the pool.
-    let pooled: PooledStream?
+    /// Nil for a stream whose redirects are left to Foundation.
+    let chain: StreamChain?
 
     init(chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation,
          responseContinuation: CheckedContinuation<URLResponse, Error>,
-         pooled: PooledStream? = nil) {
+         chain: StreamChain? = nil) {
         self.chunkContinuation = chunkContinuation
         self.responseContinuation = responseContinuation
-        self.pooled = pooled
+        self.chain = chain
     }
-    #else
-
-    init(chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation,
-         responseContinuation: CheckedContinuation<URLResponse, Error>) {
-        self.chunkContinuation = chunkContinuation
-        self.responseContinuation = responseContinuation
-    }
-    #endif
 
     /// End the stream, and fail the response if it never arrived.
     func finish(throwing error: Error?) {
@@ -534,9 +691,10 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         }
         handler?()
     }
+    #endif
 
-    /// Let Foundation follow redirects within an origin. One to another origin
-    /// ends this task, and its completion continues in that origin's session.
+    /// Let Foundation follow a redirect within an origin when there is no
+    /// caller to ask. Any other ends this task, and a new one continues it.
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -544,55 +702,98 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let stream = state(for: task)?.pooled else {
+        guard let chain = state(for: task)?.chain else {
             completionHandler(request)
             return
         }
-        stream.redirectCount += 1
-        let request = stream.redirects.adjusted(request)
+        chain.redirectCount += 1
+        let request = chain.redirects.adjusted(request)
         let destination = StreamingOrigin(request.url)
-        let redirect: PooledStream.Redirect?
-        if stream.redirectCount > StreamingRedirect.maximumCount {
+        let redirect: StreamChain.Redirect?
+        if chain.redirectCount > StreamingRedirect.maximumCount {
             redirect = .fail(URLError(.httpTooManyRedirects))
-        } else if destination.isHTTP, destination != stream.origin {
-            redirect = .follow(stream.redirects.request(following: request))
+        } else if chain.caller != nil {
+            redirect = .ask(RedirectDecision(), response)
+        } else if destination.isHTTP, destination != chain.origin {
+            redirect = .follow(chain.redirects.request(following: request))
         } else {
             redirect = nil
         }
-        let answered = stream.box.answerRedirect(endsTask: redirect != nil) {
+        let answered = chain.box.answerRedirect(endsTask: redirect != nil) {
             completionHandler(redirect == nil ? request : nil)
         }
-        if answered { stream.redirect = redirect }
-    }
-
-    /// Give the place back, then continue a redirect to another origin.
-    /// - Returns: Whether the stream has been taken care of.
-    private func completePooled(_ state: StreamState) -> Bool {
-        guard let stream = state.pooled else { return false }
-        stream.box.clear()
-        stream.lease?.release()
-        stream.lease = nil
-        guard let redirect = stream.redirect else { return false }
-        stream.redirect = nil
-        switch redirect {
-        case .follow(let request):
-            stream.configuration = StreamingRedirect.configuration(following: stream.configuration)
-            StreamingSessions.startPooled(request, state: state)
-        case .fail(let error):
-            state.finish(throwing: error)
+        guard answered else { return }
+        chain.redirect = redirect
+        if case .ask(let decision, _)? = redirect {
+            chain.box.wait(for: decision)
+            chain.caller?.ask(about: request, response: response, task: task, decision: decision)
         }
-        return true
     }
-    #endif
 
-    /// The stream to deliver to. A redirect response that ends a pooled task is
-    /// not for the caller.
-    private func receiver(for task: URLSessionTask) -> StreamState? {
-        let state = state(for: task)
+    /// End a request that has a caller to tell with the `401` it has received.
+    ///
+    /// Foundation asks once the `401` and its body have been delivered, too late
+    /// to replace them. Up to Swift 6.3 the default handling then never completes
+    /// a task for which no credential is stored.
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let chain = state(for: task)?.chain, chain.caller != nil else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        chain.isChallenged = true
+        completionHandler(.cancelAuthenticationChallenge, nil)
+    }
+
+    /// Give the place back, then end the stream or continue its redirect.
+    private func complete(_ state: StreamState, _ chain: StreamChain, task: URLSessionTask, error: Error?) {
+        chain.box.clear()
         #if os(Windows) && compiler(<6.5)
-        if state?.pooled?.redirect != nil { return nil }
+        chain.lease?.release()
+        chain.lease = nil
         #endif
-        return state
+        let redirect = chain.redirect
+        chain.redirect = nil
+
+        @Sendable func finish(_ error: Error?) {
+            state.finish(throwing: error)
+            chain.caller?.didComplete(task, error: error)
+        }
+        @Sendable func follow(_ request: URLRequest) {
+            chain.configuration = StreamingRedirect.configuration(following: chain.configuration)
+            StreamingSessions.startChained(request, state: state)
+        }
+
+        switch redirect {
+        case nil:
+            finish(chain.isChallenged && !chain.box.isCancelled ? nil : error)
+        case .fail(let error)?:
+            finish(error)
+        case .follow(let request)?:
+            follow(request)
+        case .ask(let decision, let response)?:
+            let body = chain.redirectBody
+            chain.redirectBody = Data()
+            decision.whenDecided { outcome in
+                switch outcome {
+                case .follow(let request):
+                    // A new task would load other schemes, which Foundation
+                    // doesn't do when it follows a redirect.
+                    guard StreamingOrigin(request.url).isHTTP else { return finish(URLError(.unsupportedURL)) }
+                    follow(chain.redirects.request(following: request))
+                case .refuse:
+                    state.takeResponseContinuation()?.resume(returning: response)
+                    if !body.isEmpty { state.chunkContinuation.yield(body) }
+                    finish(nil)
+                case .cancel:
+                    finish(URLError(.cancelled))
+                }
+            }
+        }
     }
 
     func urlSession(
@@ -601,7 +802,11 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        receiver(for: dataTask)?.takeResponseContinuation()?.resume(returning: response)
+        // The response of a redirect that ends its task is not for the caller
+        // yet, and neither is its body below.
+        if let state = state(for: dataTask), state.chain?.redirect == nil {
+            state.takeResponseContinuation()?.resume(returning: response)
+        }
         completionHandler(.allow)
     }
 
@@ -610,7 +815,12 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
-        receiver(for: dataTask)?.chunkContinuation.yield(data)
+        guard let state = state(for: dataTask) else { return }
+        switch state.chain?.redirect {
+        case nil: state.chunkContinuation.yield(data)
+        case .ask?: state.chain?.redirectBody.append(data)
+        case .follow?, .fail?: break
+        }
     }
 
     func urlSession(
@@ -619,10 +829,11 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         didCompleteWithError error: Error?
     ) {
         guard let state = lock.withLock({ streams.removeValue(forKey: task.taskIdentifier) }) else { return }
-        #if os(Windows) && compiler(<6.5)
-        if completePooled(state) { return }
-        #endif
-        state.finish(throwing: error)
+        guard let chain = state.chain else {
+            state.finish(throwing: error)
+            return
+        }
+        complete(state, chain, task: task, error: error)
     }
 }
 

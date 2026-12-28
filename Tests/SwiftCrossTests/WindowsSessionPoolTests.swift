@@ -17,8 +17,8 @@ struct WindowsSessionPoolTests {
         return result
     }
 
-    private func servers(_ count: Int) -> [WindowsPoolHTTPServer] {
-        let all = (0..<count).map { _ in WindowsPoolHTTPServer() }
+    private func servers(_ count: Int) -> [TestHTTPServer] {
+        let all = (0..<count).map { _ in TestHTTPServer() }
         // Each redirects to the next; a single one to itself.
         for (index, server) in all.enumerated() { server.redirectPort = all[(index + 1) % count].port }
         all.forEach { $0.start() }
@@ -33,7 +33,7 @@ struct WindowsSessionPoolTests {
     ) async throws -> String {
         do {
             let (bytes, _) = pooled
-                ? try await session.pooledStreamingBytes(for: request)
+                ? try await session.chainedStreamingBytes(for: request)
                 : try await session.unpooledStreamingBytes(for: request)
             var data = Data()
             for try await byte in bytes { data.append(byte) }
@@ -150,21 +150,11 @@ struct WindowsSessionPoolTests {
 
     // MARK: Redirects
 
-    /// What the destination receives: the request line, each header's name and
-    /// value, and the body. Header names ignore case, and values the spaces
-    /// around them, as in HTTP.
+    /// What the destination receives.
     private func received(
         _ request: URLRequest, _ configuration: URLSessionConfiguration, pooled: Bool
     ) async throws -> Set<String> {
-        let echo = try await body(URLSession(configuration: configuration), request, pooled: pooled)
-        let end = try #require(echo.range(of: "\r\n\r\n"))
-        let head = echo[..<end.lowerBound].components(separatedBy: "\r\n")
-        let headers = head.dropFirst().map { line in
-            let parts = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-            let value = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
-            return "header \(parts[0].lowercased()) = \(value)"
-        }
-        return Set(headers + ["request \(head[0])", "body \(echo[end.upperBound...])"])
+        TestHTTPServer.parts(ofEcho: try await body(URLSession(configuration: configuration), request, pooled: pooled))
     }
 
     @Test(arguments: ["GET 302", "POST 302", "POST 303", "POST 307", "PUT 308",

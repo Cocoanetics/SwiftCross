@@ -78,7 +78,11 @@ redirect themselves:
 - **Body:** none, even for 307 and 308. Foundation drops it. A `POST` keeps its
   content type.
 
-Tests compare what the other server receives with and without the pool.
+Tests compare the header names and values the other server receives with and
+without the pool. One header differs in a space, which has no meaning in HTTP:
+for a `POST` without a content type, Foundation's `HTTPURLProtocol.swift` adds
+the literal `Content-Type:application/x-www-form-urlencoded`, while the pool sets
+it as a normal header, which the same file writes with a space after the colon.
 
 ### Time limits
 

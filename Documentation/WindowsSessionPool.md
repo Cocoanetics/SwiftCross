@@ -1,0 +1,129 @@
+# Windows session pool
+
+On Windows, `URLSession.bytes(for:)` and `bytes(from:)` spread their requests
+over several sessions with at most four running transfers each. This avoids a
+crash in `dispatch.dll` ([SwiftMCP #465]). No other platform uses the pool, and
+there is no public API for it.
+
+## When to remove it
+
+Remove the pool when the oldest Windows toolchain SwiftCross supports bundles
+**curl 8.10.0 or newer**.
+
+| Swift | curl pinned for the toolchain | Pool |
+| --- | --- | --- |
+| 6.1 to 6.4 | 8.9.1 | needed |
+| 6.5 (`release/6.5.x`, `main`) | 8.20.0 | not needed for the crash |
+
+- The pins are from `utils/update_checkout/update-checkout-config.json` in
+  swiftlang/swift, read at `swift-6.3.1-RELEASE`, `swift-6.4.2-RELEASE` and
+  `main` on 2026-12-28.
+- The fix is [curl a58b50f], first released in 8.10.0.
+- A Windows test checks the version the running toolchain reports.
+
+To remove it, make `streamingBytes(for:)` in `URLSession+AsyncBytes.swift` call
+`unpooledStreamingBytes(for:)` everywhere. Then delete the `#if os(Windows)`
+blocks in that file, `StreamingSessionPool.swift` and the pool's tests.
+
+## The crash
+
+curl keeps finished connections for reuse, up to four per running transfer in a
+session. When a transfer ends and more are kept, curl closes one. Version 8.9.1
+closes that socket without first telling Foundation to stop watching it, and
+libdispatch then fails on the closed socket. With four transfers per session
+there are never more than four connections, so curl has none to close early.
+
+## Places and sessions
+
+- Sessions are separate per configuration and origin (scheme, host and port).
+- A request takes a place before its task is created and gives it back when the
+  task has completed. A cancelled task gives it back at its completion too.
+- A request never waits. If every matching session is full, a new one opens.
+- The fullest session with a free place is used first, so that the others run
+  empty and can be closed.
+
+## Closing idle sessions
+
+| Rule | Value |
+| --- | --- |
+| Session with a place taken | never closed, counts against no limit |
+| Idle session | closed after 60 s |
+| Idle sessions kept in the process | 8, beyond that the longest-idle first |
+| Earliest closing after the last task | 5 s, even over the limit |
+
+There is no limit on sessions in use. One would need a queue or an error.
+
+A session is taken out of the table under the lock that grants places, so no
+task can start in it. It is then told to finish, and released once it has
+reported that it is closed.
+
+Closing is compiled in only for Swift older than 6.5. From curl 8.11 on,
+releasing a session can abort the process ([swift-corelibs-foundation #5203]),
+so later toolchains keep every session.
+
+## Redirects
+
+Foundation follows a redirect within an origin itself. For one to another
+origin, the pool ends the task, gives the place back and continues with a new
+task in a session of that origin. The limit of 20 redirects covers the whole
+chain.
+
+The new request is what Foundation 6.3.1 and 6.4.2 send when they follow the
+redirect themselves:
+
+- **Headers:** all of the original request's, including `Authorization` and
+  `Cookie`.
+- **Cookies:** none are added from the cookie store. Foundation adds them only to
+  the first request.
+- **Body:** none, even for 307 and 308. Foundation drops it. A `POST` keeps its
+  content type.
+
+Tests compare what the other server receives with and without the pool.
+
+### Time limits
+
+A redirect restarts no overall time limit, because there is none: Foundation
+6.3.1 and 6.4.2 store `timeoutIntervalForResource` but never use it. The pool
+adds none either, as that would end requests on Windows that run today.
+
+`timeoutIntervalForRequest` limits the time without data. Foundation starts it
+again at every redirect, with or without the pool.
+
+A test fails if Foundation begins to enforce the resource limit. The pool then
+has to carry the remaining time across a redirect.
+
+### Cancellation
+
+Foundation stops the process if a redirect is answered after the task's
+cancellation was handled. The pool therefore answers under the lock that also
+guards cancelling:
+
+- Cancelled before the answer: no answer is given, and the cancelled task ends.
+- Cancelled after the pool ended the task: no new task starts, no place is taken
+  and the stream ends with `URLError.cancelled`.
+
+## What the pool does not cover
+
+- `URLSession.data(for:)` and other requests that don't go through `bytes`.
+- Lost replies ([SwiftMCP #471]), a separate fault.
+
+## Measurement
+
+`WindowsSessionPoolMeasurement` compares the pool with one session per
+configuration, in 30 processes per side and setting. It is off unless
+`SWIFTCROSS_POOL_MEASURE` names a setting:
+
+| Setting | Workload per process, from eight sessions at once |
+| --- | --- |
+| `one` | 60 bursts of ten requests to one server |
+| `five` | the same, spread over five servers |
+| `redirect` | the same, each redirected to another of the five |
+| `open` | 6 bursts beside four open streams per session |
+| `close` | 20 bursts to two servers, all sessions closed after each |
+
+Results: pending.
+
+[SwiftMCP #465]: https://github.com/Cocoanetics/SwiftMCP/issues/465
+[SwiftMCP #471]: https://github.com/Cocoanetics/SwiftMCP/issues/471
+[curl a58b50f]: https://github.com/curl/curl/commit/a58b50fca6eb543896a7c1cb05bb21aa1fc49251
+[swift-corelibs-foundation #5203]: https://github.com/swiftlang/swift-corelibs-foundation/issues/5203

@@ -145,7 +145,8 @@ private func swiftCrossLocalIPAddressWindows() -> String? {
         inet_ntop(AF_INET, $0, &text, 46)
     }
     guard converted != nil else { return nil }
-    let result = String(cString: text)
+    let bytes = text.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+    let result = String(decoding: bytes, as: UTF8.self)
     return result.isEmpty ? nil : result
 }
 

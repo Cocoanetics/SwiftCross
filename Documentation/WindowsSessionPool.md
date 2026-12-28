@@ -125,8 +125,38 @@ configuration, in 30 processes per side and setting. It is off unless
 | `open` | 6 bursts beside four open streams per session |
 | `close` | 20 bursts to two servers, all sessions closed after each |
 
-Results: pending.
+Swift 6.4.2, curl 8.9.1, `windows-2025-vs2026` image 20261213.340.1, 2026-12-28,
+[run 52224810753]:
 
+| Setting | Crashed, one session | Crashed, pool | Lost replies, one session | Lost replies, pool |
+| --- | ---: | ---: | ---: | ---: |
+| `one` | 1 of 30 | 0 of 30 | 352 of 139,200 (0.25 %) | 259 of 144,000 (0.18 %) |
+| `five` | 30 of 30 | 0 of 30 | no process finished | 117 of 144,000 (0.08 %) |
+| `redirect` | 30 of 30 | 0 of 30 | no process finished | 226 of 144,000 (0.16 %) |
+| `open` | 0 of 30 | 0 of 30 | 194 of 14,400 (1.35 %) | 238 of 14,400 (1.65 %) |
+| `close` | 9 of 30 | 0 of 30 | 80 of 33,600 (0.24 %) | 36 of 48,000 (0.08 %) |
+
+- Lost replies are requests that timed out, counted in processes that finished.
+- Every pool process finished without another error, gave back every place it
+  took and never had more than four in one session.
+- In `close`, each pool process closed all of its 610 to 640 sessions, after a
+  quiet period of 0.25 s instead of 5 s. The other settings used the normal
+  limits and closed up to 211 sessions per process.
+- The most sessions open at once were 80 per process, in `redirect`.
+
+What the figures don't show:
+
+- **Crash rate:** no crash in 30 processes still allows a true rate of up to
+  about 10 % per setting.
+- **`one`:** only 1 of 30 processes crashed without the pool, against 22 of 30 in
+  the prototype's measurement. The cause is not known, so this setting says
+  little about the pool this time.
+- **Lost replies:** the pool lost a larger share with open streams and a smaller
+  one with `one` and `close`. Whether the pool causes either is not established.
+- **TLS:** the test server speaks plain HTTP. Closing sessions with TLS
+  connections was not measured.
+
+[run 52224810753]: https://github.com/Cocoanetics/SwiftCross/actions/runs/52224810753
 [SwiftMCP #465]: https://github.com/Cocoanetics/SwiftMCP/issues/465
 [SwiftMCP #471]: https://github.com/Cocoanetics/SwiftMCP/issues/471
 [curl a58b50f]: https://github.com/curl/curl/commit/a58b50fca6eb543896a7c1cb05bb21aa1fc49251

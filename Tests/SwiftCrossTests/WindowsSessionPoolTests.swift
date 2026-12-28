@@ -25,19 +25,30 @@ struct WindowsSessionPoolTests {
         return all
     }
 
-    private func body(_ session: URLSession, _ request: URLRequest, pooled: Bool = true) async throws -> String {
-        let (bytes, _) = pooled
-            ? try await session.pooledStreamingBytes(for: request)
-            : try await session.unpooledStreamingBytes(for: request)
-        var data = Data()
-        for try await byte in bytes { data.append(byte) }
-        return String(decoding: data, as: UTF8.self)
+    /// Repeats a request that timed out, at most twice. Foundation on Windows
+    /// loses a reply now and then, with and without the pool
+    /// (Cocoanetics/SwiftMCP#471); a fault of the pool would show every time.
+    private func body(
+        _ session: URLSession, _ request: URLRequest, pooled: Bool = true, repeats: Int = 2
+    ) async throws -> String {
+        do {
+            let (bytes, _) = pooled
+                ? try await session.pooledStreamingBytes(for: request)
+                : try await session.unpooledStreamingBytes(for: request)
+            var data = Data()
+            for try await byte in bytes { data.append(byte) }
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            guard repeats > 0, (error as NSError).code == URLError.timedOut.rawValue else { throw error }
+            print("Repeating after a lost reply, pooled: \(pooled), \(request)")
+            return try await body(session, request, pooled: pooled, repeats: repeats - 1)
+        }
     }
 
     /// "ok", or the error code.
-    private func outcome(_ session: URLSession, _ url: URL, pooled: Bool) async -> String {
+    private func outcome(_ session: URLSession, _ url: URL, pooled: Bool, repeats: Int = 2) async -> String {
         do {
-            _ = try await body(session, URLRequest(url: url), pooled: pooled)
+            _ = try await body(session, URLRequest(url: url), pooled: pooled, repeats: repeats)
             return "ok"
         } catch {
             return "\((error as NSError).code)"
@@ -245,9 +256,10 @@ struct WindowsSessionPoolTests {
             "/slowredirect302/stall": "\(URLError.timedOut.rawValue)"
         ]
         for (path, result) in expected {
-            let today = await outcome(caller, servers[0].url(path), pooled: false)
+            let repeats = result == "ok" ? 2 : 0
+            let today = await outcome(caller, servers[0].url(path), pooled: false, repeats: repeats)
             #expect(today == result, "today \(path)")
-            let pooled = await outcome(caller, servers[0].url(path), pooled: true)
+            let pooled = await outcome(caller, servers[0].url(path), pooled: true, repeats: repeats)
             #expect(pooled == result, "pool \(path)")
         }
         let free = try await everyPlaceIsFree()

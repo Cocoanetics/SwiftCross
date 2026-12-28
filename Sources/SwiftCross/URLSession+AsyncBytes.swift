@@ -121,7 +121,11 @@ extension URLSession {
         return (timeout.isFinite && timeout <= maxSafe) ? timeout : maxSafe
     }
 
-    private func streamingBytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
+    // Internal switch is solely for the draft's baseline measurement. Public
+    // entry points always use the platform default.
+    func streamingBytes(
+        for request: URLRequest, pooled: Bool = StreamingSessions.poolByDefault
+    ) async throws -> (AsyncBytes, URLResponse) {
         let (chunks, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
 
         // swift-corelibs URLSession can't attach a data delegate to an
@@ -132,17 +136,15 @@ extension URLSession {
         // long-lived and shared by every caller with an equivalent
         // configuration -- see `StreamingSessions` for why they are never
         // created per request and released.
-        let companion = StreamingSessions.companion(for: configuration)
+        let source = configuration
         let box = TaskBox()
         return try await withTaskCancellationHandler {
             let response = try await withCheckedThrowingContinuation {
                 (responseContinuation: CheckedContinuation<URLResponse, Error>) in
-                let task = companion.startStream(
-                    for: request,
-                    chunkContinuation: continuation,
-                    responseContinuation: responseContinuation
-                )
-                box.set(task)
+                let state = StreamState(chunkContinuation: continuation,
+                                        responseContinuation: responseContinuation,
+                                        configuration: source, box: box, pooled: pooled)
+                StreamingSessions.start(request, state: state)
                 // Consumer stopped reading (end of body, early break, or its
                 // Task was cancelled): cancel the transfer. Per-stream state is
                 // dropped when the task reports completion.
@@ -193,11 +195,12 @@ private final class TaskBox: @unchecked Sendable {
 /// pending fix in #5491. No invalidation call avoids it, because invalidation
 /// does not close pooled connections.
 ///
-/// So there is one companion per distinct configuration (in practice one or
-/// two per process), and all per-stream state lives in the router and is
-/// removed when its task completes. Memory is bounded by the number of distinct
-/// configurations and the number of streams in flight, not by how many
-/// requests a process makes. Cookie, credential and cache storages are matched
+/// Windows additionally partitions companions by origin and reserves at most
+/// four tasks per companion (curl 8.9.1's connection cache close-order fault).
+/// Other platforms keep one companion per configuration. Pool size follows
+/// peak concurrency per configuration and origin; sessions are never evicted.
+/// Per-stream state is removed only when its task completes.
+/// Cookie, credential and cache storages are matched
 /// by identity so streams never share a cookie jar they didn't share before;
 /// a caller that builds a brand-new `.ephemeral` configuration (and with it a
 /// fresh in-memory cookie store) for every request therefore gets a companion
@@ -217,22 +220,50 @@ enum StreamingSessions {
         }
     }
 
+    #if os(Windows)
+    static let poolByDefault = true
+    #else
+    static let poolByDefault = false
+    #endif
+
+    static let pool = StreamingSessionPool<StreamingCompanion>()
+
+    fileprivate static func start(_ request: URLRequest, state: StreamState) {
+        guard state.pooled else {
+            companion(for: state.configuration).start(request, state: state, completion: {})
+            return
+        }
+        let origin = StreamingOrigin(request.url)
+        let reservation = pool.reserve(matching: {
+            $0.origin == origin && $0.matches(state.configuration)
+        }, create: {
+            StreamingCompanion(configuration: state.configuration, origin: origin)
+        })
+        reservation.resource.start(request, state: state, completion: { reservation.complete() })
+    }
+
     /// Number of companion sessions and of streams currently in flight.
     /// Exposed for tests.
     static var diagnostics: (sessions: Int, inFlightStreams: Int) {
+        #if os(Windows)
+        return pool.diagnostics
+        #else
         let all = lock.withLock { companions }
         return (all.count, all.reduce(0) { $0 + $1.inFlightCount })
+        #endif
     }
 }
 
 /// One long-lived streaming session plus the router that dispatches its
 /// delegate callbacks to per-task streams.
 final class StreamingCompanion: @unchecked Sendable {
+    let origin: StreamingOrigin?
     private let source: URLSessionConfiguration
     private let session: URLSession
     private let router: StreamingRouter
 
-    init(configuration: URLSessionConfiguration) {
+    init(configuration: URLSessionConfiguration, origin: StreamingOrigin? = nil) {
+        self.origin = origin
         // Keep an untouched copy for matching later callers.
         source = configuration.copy() as! URLSessionConfiguration
         // Clamp non-finite / oversized timeouts before they reach
@@ -247,17 +278,12 @@ final class StreamingCompanion: @unchecked Sendable {
 
     var inFlightCount: Int { router.count }
 
-    func startStream(
-        for request: URLRequest,
-        chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation,
-        responseContinuation: CheckedContinuation<URLResponse, Error>
-    ) -> URLSessionDataTask {
+    fileprivate func start(_ request: URLRequest, state: StreamState,
+                           completion: @escaping @Sendable () -> Void) {
         let task = session.dataTask(with: request)
-        // Register before resuming so no callback can arrive unrouted.
-        router.register(task, StreamState(chunkContinuation: chunkContinuation,
-                                          responseContinuation: responseContinuation))
+        router.register(task, state, completion: completion)
+        state.box.set(task)
         task.resume()
-        return task
     }
 
     /// Whether `other` would configure a session the same way as this one.
@@ -299,9 +325,20 @@ private final class StreamState: @unchecked Sendable {
     private let lock = NSLock()
     private var responseContinuation: CheckedContinuation<URLResponse, Error>?
     let chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation
+    var configuration: URLSessionConfiguration
+    let box: TaskBox
+    let pooled: Bool
+    // Accessed on a serial delegate queue, before handoff to the next task.
+    var redirect: URLRequest?
+    var redirectCount = 0
+    var redirectError: Error?
 
     init(chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation,
-         responseContinuation: CheckedContinuation<URLResponse, Error>) {
+         responseContinuation: CheckedContinuation<URLResponse, Error>,
+         configuration: URLSessionConfiguration, box: TaskBox, pooled: Bool) {
+        self.pooled = pooled
+        self.configuration = configuration
+        self.box = box
         self.chunkContinuation = chunkContinuation
         self.responseContinuation = responseContinuation
     }
@@ -322,16 +359,47 @@ private final class StreamState: @unchecked Sendable {
 /// `AsyncThrowingStream`, and forgets the stream when its task completes.
 private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private var streams: [Int: StreamState] = [:]
+    private struct Transfer {
+        let state: StreamState
+        let completion: @Sendable () -> Void
+    }
+    private var streams: [Int: Transfer] = [:]
 
     var count: Int { lock.withLock { streams.count } }
 
-    func register(_ task: URLSessionTask, _ state: StreamState) {
-        lock.withLock { streams[task.taskIdentifier] = state }
+    func register(_ task: URLSessionTask, _ state: StreamState,
+                  completion: @escaping @Sendable () -> Void) {
+        lock.withLock { streams[task.taskIdentifier] = Transfer(state: state, completion: completion) }
     }
 
     private func state(for task: URLSessionTask) -> StreamState? {
-        lock.withLock { streams[task.taskIdentifier] }
+        lock.withLock { streams[task.taskIdentifier]?.state }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let state = state(for: task) else { completionHandler(nil); return }
+        guard state.pooled else { completionHandler(request); return }
+        state.redirectCount += 1
+        guard state.redirectCount <= 20 else {
+            state.redirectError = URLError(.httpTooManyRedirects)
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        guard StreamingOrigin(task.currentRequest?.url) != StreamingOrigin(request.url) else {
+            completionHandler(request)
+            return
+        }
+        let (next, config) = StreamingRedirect.withoutSourceCredentials(request, configuration: state.configuration)
+        state.configuration = config
+        state.redirect = next
+        // Reject automatic following. Completion frees the old reservation
+        // before starting on the destination origin's session.
+        completionHandler(nil)
+        task.cancel()
     }
 
     func urlSession(
@@ -340,7 +408,9 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        state(for: dataTask)?.takeResponseContinuation()?.resume(returning: response)
+        if let state = state(for: dataTask), state.redirect == nil, state.redirectError == nil {
+            state.takeResponseContinuation()?.resume(returning: response)
+        }
         completionHandler(.allow)
     }
 
@@ -349,7 +419,9 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
-        state(for: dataTask)?.chunkContinuation.yield(data)
+        if let state = state(for: dataTask), state.redirect == nil, state.redirectError == nil {
+            state.chunkContinuation.yield(data)
+        }
     }
 
     func urlSession(
@@ -357,8 +429,15 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        guard let state = lock.withLock({ streams.removeValue(forKey: task.taskIdentifier) }) else { return }
-        if let error {
+        guard let transfer = lock.withLock({ streams.removeValue(forKey: task.taskIdentifier) }) else { return }
+        transfer.completion()
+        let state = transfer.state
+        if let redirect = state.redirect {
+            state.redirect = nil
+            StreamingSessions.start(redirect, state: state)
+            return
+        }
+        if let error = state.redirectError ?? error {
             state.takeResponseContinuation()?.resume(throwing: error)
             state.chunkContinuation.finish(throwing: error)
         } else {

@@ -95,6 +95,11 @@ extension URLSession {
     }
 
     /// Cross-platform port of Apple's `URLSession.bytes(for:delegate:)`.
+    ///
+    /// On Windows with Swift 6.1 to 6.4, concurrent requests to a server are
+    /// spread over several sessions, and the configuration's
+    /// `httpMaximumConnectionsPerHost` applies to each of them, not to all
+    /// together.
     public func bytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
         try await streamingBytes(for: request)
     }
@@ -122,19 +127,19 @@ extension URLSession {
     }
 
     private func streamingBytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
-        #if os(Windows)
-        // REMOVE THE POOL when the oldest supported Windows toolchain bundles
-        // curl 8.10.0 or newer, which fixes the crash the pool avoids
-        // (curl/curl@a58b50f). Swift 6.1 to 6.4 bundle 8.9.1; the 6.5 branch
-        // pins 8.20.0. Then this function is `unpooledStreamingBytes` on every
-        // platform. See Documentation/WindowsSessionPool.md.
+        #if os(Windows) && compiler(<6.5)
+        // Swift 6.1 to 6.4 bundle curl 8.9.1, whose crash the pool avoids. curl
+        // 8.10.0 fixes it (curl/curl@a58b50f), and the Swift 6.5 branch pins
+        // 8.20.0, so later toolchains don't use the pool. REMOVE THE POOL when
+        // Swift 6.5 is the oldest supported Windows toolchain.
+        // See Documentation/WindowsSessionPool.md.
         return try await pooledStreamingBytes(for: request)
         #else
         return try await unpooledStreamingBytes(for: request)
         #endif
     }
 
-    #if os(Windows)
+    #if os(Windows) && compiler(<6.5)
     /// Stream through a session with at most four running transfers.
     func pooledStreamingBytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
         let source = configuration
@@ -148,8 +153,8 @@ extension URLSession {
     }
     #endif
 
-    /// Stream through the one companion session for this configuration. Windows
-    /// only does so in tests, to compare the pool with it.
+    /// Stream through the one companion session for this configuration. Where
+    /// the pool is used, only tests do so, to compare the two.
     func unpooledStreamingBytes(for request: URLRequest) async throws -> (AsyncBytes, URLResponse) {
         // swift-corelibs URLSession can't attach a data delegate to an
         // existing session (task-level delegates never see body chunks, and
@@ -218,7 +223,7 @@ private final class TaskBox: @unchecked Sendable {
         task?.cancel()
     }
 
-    #if os(Windows)
+    #if os(Windows) && compiler(<6.5)
     var isCancelled: Bool { lock.withLock { cancelled } }
 
     /// Forget the completed task, so that a stream the caller still holds
@@ -269,9 +274,8 @@ private final class TaskBox: @unchecked Sendable {
 /// fresh in-memory cookie store) for every request therefore gets a companion
 /// per store, and should keep one configuration instead.
 ///
-/// Windows streams don't use these companions but `pool`, which opens more
-/// sessions per configuration and closes idle ones. Closing is safe there for
-/// the curl version named at `closesIdleSessions`.
+/// On Windows, Swift 6.1 to 6.4 don't use these companions but `pool`, which
+/// opens more sessions per configuration and closes idle ones.
 enum StreamingSessions {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var companions: [StreamingCompanion] = []
@@ -294,30 +298,21 @@ enum StreamingSessions {
         return (all.count, all.reduce(0) { $0 + $1.inFlightCount })
     }
 
-    #if os(Windows)
+    #if os(Windows) && compiler(<6.5)
     typealias Pool = StreamingSessionPool<StreamingCompanion>
-
-    /// Closes idle sessions. Only for toolchains whose curl was checked: Swift
-    /// 6.1 to 6.4 bundle 8.9.1. From 8.11 on, releasing a session can abort
-    /// (swiftlang/swift-corelibs-foundation#5203), so newer toolchains keep
-    /// every session.
-    #if compiler(<6.5)
-    private static let closer: Pool.Closer? = { companion, closed in
-        // Leave the session's own delegate queue before letting go of it.
-        companion.close { poolQueue.async(execute: closed) }
-    }
-    #else
-    private static let closer: Pool.Closer? = nil
-    #endif
-
-    static var closesIdleSessions: Bool { closer != nil }
 
     private static let poolQueue = DispatchQueue(label: "SwiftCross.StreamingSessionPool")
 
+    /// Closes idle sessions, which is only safe with the curl these toolchains
+    /// bundle, 8.9.1. From 8.11 on, releasing a session can abort
+    /// (swiftlang/swift-corelibs-foundation#5203).
     static let pool = Pool(
         clock: { TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 },
         schedule: { delay, work in poolQueue.asyncAfter(deadline: .now() + delay, execute: work) },
-        close: closer
+        close: { companion, closed in
+            // Leave the session's own delegate queue before letting go of it.
+            companion.close { poolQueue.async(execute: closed) }
+        }
     )
 
     /// Start a request, or the next hop of a redirected one, in the pool.
@@ -341,7 +336,7 @@ enum StreamingSessions {
     #endif
 }
 
-#if os(Windows)
+#if os(Windows) && compiler(<6.5)
 /// What a pooled request carries from session to session.
 ///
 /// `@unchecked Sendable`: only the starter and then the delegate queue of the
@@ -352,6 +347,7 @@ private final class PooledStream: @unchecked Sendable {
     var origin: StreamingOrigin?
     var lease: StreamingSessions.Pool.Lease?
     var redirectCount = 0
+    var redirects = StreamingRedirect()
     /// Set while the current task ends only to be continued or failed.
     var redirect: Redirect?
 
@@ -405,7 +401,7 @@ final class StreamingCompanion: @unchecked Sendable {
         return task
     }
 
-    #if os(Windows)
+    #if os(Windows) && compiler(<6.5)
     fileprivate func startPooledStream(for request: URLRequest, state: StreamState, box: TaskBox) {
         let task = session.dataTask(with: request)
         router.register(task, state)
@@ -462,7 +458,7 @@ private final class StreamState: @unchecked Sendable {
     private let lock = NSLock()
     private var responseContinuation: CheckedContinuation<URLResponse, Error>?
     let chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation
-    #if os(Windows)
+    #if os(Windows) && compiler(<6.5)
     /// Nil for a stream outside the pool.
     let pooled: PooledStream?
 
@@ -524,7 +520,7 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         lock.withLock { streams[task.taskIdentifier] }
     }
 
-    #if os(Windows)
+    #if os(Windows) && compiler(<6.5)
     private var invalidationHandler: (@Sendable () -> Void)?
 
     func setInvalidationHandler(_ handler: @escaping @Sendable () -> Void) {
@@ -553,12 +549,13 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
             return
         }
         stream.redirectCount += 1
+        let request = stream.redirects.adjusted(request)
         let destination = StreamingOrigin(request.url)
         let redirect: PooledStream.Redirect?
         if stream.redirectCount > StreamingRedirect.maximumCount {
             redirect = .fail(URLError(.httpTooManyRedirects))
         } else if destination.isHTTP, destination != stream.origin {
-            redirect = .follow(StreamingRedirect.request(following: request))
+            redirect = .follow(stream.redirects.request(following: request))
         } else {
             redirect = nil
         }
@@ -592,7 +589,7 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
     /// not for the caller.
     private func receiver(for task: URLSessionTask) -> StreamState? {
         let state = state(for: task)
-        #if os(Windows)
+        #if os(Windows) && compiler(<6.5)
         if state?.pooled?.redirect != nil { return nil }
         #endif
         return state
@@ -622,7 +619,7 @@ private final class StreamingRouter: NSObject, URLSessionDataDelegate, @unchecke
         didCompleteWithError error: Error?
     ) {
         guard let state = lock.withLock({ streams.removeValue(forKey: task.taskIdentifier) }) else { return }
-        #if os(Windows)
+        #if os(Windows) && compiler(<6.5)
         if completePooled(state) { return }
         #endif
         state.finish(throwing: error)

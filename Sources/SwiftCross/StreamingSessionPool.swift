@@ -5,7 +5,7 @@
 //  The bookkeeping behind the Windows session pool: who has a place in which
 //  session, and when a session nobody uses may be closed. It knows nothing
 //  about URLSession, so its unit tests run on every platform. Only Windows
-//  uses it; see `Documentation/WindowsSessionPool.md`.
+//  with Swift older than 6.5 uses it; see `Documentation/WindowsSessionPool.md`.
 //
 
 import Foundation
@@ -87,7 +87,7 @@ final class StreamingSessionPool<Resource: AnyObject & Sendable>: @unchecked Sen
     private let lock = NSLock()
     private let clock: Clock
     private let schedule: Scheduler
-    private let close: Closer?
+    private let close: Closer
     private var currentLimits: Limits
     private var entries: [Entry] = []
     /// Keeps sessions alive until they reported that they are closed.
@@ -96,8 +96,7 @@ final class StreamingSessionPool<Resource: AnyObject & Sendable>: @unchecked Sen
     private var sweepCount = 0
     private var totals = Diagnostics()
 
-    /// - Parameter close: `nil` keeps every session for the process lifetime.
-    init(limits: Limits = Limits(), clock: @escaping Clock, schedule: @escaping Scheduler, close: Closer?) {
+    init(limits: Limits = Limits(), clock: @escaping Clock, schedule: @escaping Scheduler, close: @escaping Closer) {
         currentLimits = limits
         self.clock = clock
         self.schedule = schedule
@@ -176,7 +175,7 @@ final class StreamingSessionPool<Resource: AnyObject & Sendable>: @unchecked Sen
             return (due.map(\.resource), planSweep(now: now))
         }
         for resource in due {
-            close?(resource) { [self] in
+            close(resource) { [self] in
                 _ = lock.withLock { closing.removeValue(forKey: ObjectIdentifier(resource)) }
             }
         }
@@ -198,7 +197,7 @@ final class StreamingSessionPool<Resource: AnyObject & Sendable>: @unchecked Sen
     /// Returns a sweep to start unless one is already due early enough.
     /// Requires the lock.
     private func planSweep(now: TimeInterval) -> (id: Int, delay: TimeInterval)? {
-        guard close != nil, let deadline = closingTimes().map(\.deadline).min() else { return nil }
+        guard let deadline = closingTimes().map(\.deadline).min() else { return nil }
         if let pendingSweep, pendingSweep.deadline <= deadline { return nil }
         sweepCount += 1
         pendingSweep = (sweepCount, deadline)
@@ -228,20 +227,41 @@ struct StreamingOrigin: Equatable, Sendable {
 
 /// Continues a redirect as a new task in another session, sending exactly what
 /// swift-corelibs-foundation sends when it follows the redirect itself.
-enum StreamingRedirect {
+///
+/// One value accompanies a request through its chain of redirects.
+struct StreamingRedirect {
     /// Foundation's limit, applied across all sessions of one request.
     static let maximumCount = 20
+
+    /// Whether the request carries a content type that Foundation would not
+    /// have stored in it.
+    private var addedContentType = false
+
+    /// The request Foundation proposed, without a content type added for an
+    /// earlier hop if this one is no longer a `POST`.
+    ///
+    /// Foundation adds the type anew to each `POST` it sends, so it doesn't
+    /// survive a change to `GET`. Applies to every redirect, also one that
+    /// Foundation follows itself.
+    mutating func adjusted(_ proposed: URLRequest) -> URLRequest {
+        guard addedContentType, proposed.httpMethod != "POST" else { return proposed }
+        addedContentType = false
+        var next = proposed
+        next.setValue(nil, forHTTPHeaderField: "Content-Type")
+        return next
+    }
 
     /// The request Foundation proposed, without its body.
     ///
     /// Foundation follows a redirect without a body, whatever the status code
     /// (`knownBody = .none` in `_HTTPURLProtocol`), but still labels a `POST`
     /// that had one. A new task would send the body to the other server.
-    static func request(following proposed: URLRequest) -> URLRequest {
+    mutating func request(following proposed: URLRequest) -> URLRequest {
         var next = proposed
         let hadBody = proposed.httpBody?.isEmpty == false || proposed.httpBodyStream != nil
         if hadBody, next.httpMethod == "POST", next.value(forHTTPHeaderField: "Content-Type") == nil {
             next.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            addedContentType = true
         }
         next.httpBodyStream = nil
         next.httpBody = nil

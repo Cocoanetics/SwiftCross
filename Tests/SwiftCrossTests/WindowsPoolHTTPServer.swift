@@ -1,6 +1,6 @@
 // Loopback HTTP/1.1 keep-alive server for the Windows session pool tests.
 // Adapted from SwiftMCP #466, commit 7a7ae93.
-#if os(Windows)
+#if os(Windows) && compiler(<6.5)
 import Foundation
 import WinSDK
 

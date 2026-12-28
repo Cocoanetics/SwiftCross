@@ -1,29 +1,32 @@
 # Windows session pool
 
-On Windows, `URLSession.bytes(for:)` and `bytes(from:)` spread their requests
-over several sessions with at most four running transfers each. This avoids a
-crash in `dispatch.dll` ([SwiftMCP #465]). No other platform uses the pool, and
-there is no public API for it.
+On Windows with Swift 6.1 to 6.4, `URLSession.bytes(for:)` and `bytes(from:)`
+spread their requests over several sessions with at most four running transfers
+each. This avoids a crash in `dispatch.dll` ([SwiftMCP #465]). Other platforms and
+later Swift versions don't use the pool, and there is no public API for it.
 
 ## When to remove it
 
-Remove the pool when the oldest Windows toolchain SwiftCross supports bundles
-**curl 8.10.0 or newer**.
+Remove the pool when Swift 6.5 is the oldest Windows toolchain SwiftCross
+supports. **curl 8.10.0** fixes the crash.
 
 | Swift | curl pinned for the toolchain | Pool |
 | --- | --- | --- |
-| 6.1 to 6.4 | 8.9.1 | needed |
-| 6.5 (`release/6.5.x`, `main`) | 8.20.0 | not needed for the crash |
+| 6.1 to 6.4 | 8.9.1 | used |
+| 6.5 (`release/6.5.x`, `main`) | 8.20.0 | not compiled in |
 
 - The pins are from `utils/update_checkout/update-checkout-config.json` in
   swiftlang/swift, read at `swift-6.3.1-RELEASE`, `swift-6.4.2-RELEASE` and
   `main` on 2026-12-28.
 - The fix is [curl a58b50f], first released in 8.10.0.
 - A Windows test checks the version the running toolchain reports.
+- Swift 6.5 on Windows has not been tested. It uses one session per
+  configuration, as every other platform does.
 
 To remove it, make `streamingBytes(for:)` in `URLSession+AsyncBytes.swift` call
-`unpooledStreamingBytes(for:)` everywhere. Then delete the `#if os(Windows)`
-blocks in that file, `StreamingSessionPool.swift` and the pool's tests.
+`unpooledStreamingBytes(for:)` everywhere. Then delete the
+`#if os(Windows) && compiler(<6.5)` blocks in that file,
+`StreamingSessionPool.swift` and the pool's tests.
 
 ## The crash
 
@@ -42,6 +45,17 @@ there are never more than four connections, so curl has none to close early.
 - The fullest session with a free place is used first, so that the others run
   empty and can be closed.
 
+### Connections per host
+
+`httpMaximumConnectionsPerHost` applies to each session, because Foundation hands
+it to curl per session. With the pool it is therefore **no longer a limit for the
+host**: a caller that sets it to 1 and starts five streams to one server opens two
+connections, where one session opens one. The default limit is affected too once
+enough requests run at the same time.
+
+Keeping the limit across sessions would need a queue for requests, which the pool
+avoids on purpose.
+
 ## Closing idle sessions
 
 | Rule | Value |
@@ -57,9 +71,9 @@ A session is taken out of the table under the lock that grants places, so no
 task can start in it. It is then told to finish, and released once it has
 reported that it is closed.
 
-Closing is compiled in only for Swift older than 6.5. From curl 8.11 on,
-releasing a session can abort the process ([swift-corelibs-foundation #5203]),
-so later toolchains keep every session.
+From curl 8.11 on, releasing a session can abort the process
+([swift-corelibs-foundation #5203]). That is another reason not to use the pool
+with later toolchains.
 
 ## Redirects
 
@@ -76,7 +90,8 @@ redirect themselves:
 - **Cookies:** none are added from the cookie store. Foundation adds them only to
   the first request.
 - **Body:** none, even for 307 and 308. Foundation drops it. A `POST` keeps its
-  content type.
+  content type. The default type that Foundation adds to a `POST` ends when a
+  later redirect turns the request into a `GET`.
 
 Tests compare the header names and values the other server receives with and
 without the pool. One header differs in a space, which has no meaning in HTTP:

@@ -2,7 +2,7 @@
 // workload in its own process. Off unless SWIFTCROSS_POOL_MEASURE names a
 // setting (one, five, redirect, open, close), as it takes about 20 minutes.
 // Process handling adapted from SwiftMCP #466, commit 7a7ae93.
-#if os(Windows)
+#if os(Windows) && compiler(<6.5)
 import Foundation
 import FoundationNetworking
 import Testing

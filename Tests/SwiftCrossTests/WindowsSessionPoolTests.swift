@@ -1,6 +1,6 @@
 // The Windows session pool against a loopback server. "Today's path" is the
-// one companion session per configuration that every other platform uses.
-#if os(Windows)
+// one companion session per configuration, which is used wherever the pool is not.
+#if os(Windows) && compiler(<6.5)
 import Foundation
 import FoundationNetworking
 import Testing
@@ -76,10 +76,10 @@ struct WindowsSessionPoolTests {
         return try await run()
     }
 
-    /// Closing is compiled in for toolchains that bundle this version.
-    @Test func closingIsLimitedToTheCheckedCurlVersion() async throws {
+    /// The pool is compiled in for toolchains that bundle this version.
+    @Test func poolIsLimitedToTheCheckedCurlVersion() async throws {
         let echo = try await body(URLSession(configuration: configuration()), URLRequest(url: servers(1)[0].url("/echo")))
-        #expect(!StreamingSessions.closesIdleSessions || echo.contains("curl/8.9.1"), "\(echo)")
+        #expect(echo.contains("curl/8.9.1"), "\(echo)")
     }
 
     // MARK: Places
@@ -106,7 +106,6 @@ struct WindowsSessionPoolTests {
     // MARK: Closing
 
     @Test func idleSessionsCloseWhileAnOpenStreamKeepsRunning() async throws {
-        guard StreamingSessions.closesIdleSessions else { return }
         let servers = servers(5)
         let caller = URLSession(configuration: configuration())
         try await withLimits(.init(maximumIdle: 0, idleLifetime: 0.2, quietPeriod: 0.2)) {
@@ -130,7 +129,6 @@ struct WindowsSessionPoolTests {
     }
 
     @Test func aStreamStillHeldDoesNotKeepAClosedSessionAlive() async throws {
-        guard StreamingSessions.closesIdleSessions else { return }
         let url = servers(1)[0].url()
         let caller = URLSession(configuration: configuration())
         try await withLimits(.init(maximumIdle: 0, idleLifetime: 0.2, quietPeriod: 0.2)) {
@@ -169,13 +167,25 @@ struct WindowsSessionPoolTests {
         return Set(headers + ["request \(head[0])", "body \(echo[end.upperBound...])"])
     }
 
-    @Test(arguments: ["GET 302", "POST 302", "POST 303", "POST 307", "PUT 308"])
+    @Test(arguments: ["GET 302", "POST 302", "POST 303", "POST 307", "PUT 308",
+                      "POST 307 302", "POST 307 307 302"])
     func destinationReceivesWhatTodaysPathSends(_ setting: String) async throws {
         let parts = setting.split(separator: " ").map(String.init)
-        let servers = servers(2)
-        var request = URLRequest(url: servers[0].url("/redirect\(parts[1])/echo", host: "localhost"))
-        request.httpMethod = parts[0]
-        if parts[0] != "GET" { request.httpBody = Data("the body".utf8) }
+        let path = parts.dropFirst().map { "/redirect\($0)" }.joined() + "/echo"
+        // The first redirect leaves "localhost" for "127.0.0.1". With one
+        // server, any later ones stay within that origin.
+        for count in parts.count > 2 ? [1, 2] : [2] {
+            let start = servers(count)[0].url(path, host: "localhost")
+            try await compareWithTodaysPath(start, method: parts[0])
+        }
+        let free = try await everyPlaceIsFree()
+        #expect(free)
+    }
+
+    private func compareWithTodaysPath(_ start: URL, method: String) async throws {
+        var request = URLRequest(url: start)
+        request.httpMethod = method
+        if method != "GET" { request.httpBody = Data("the body".utf8) }
         for credentials in ["none", "request", "configuration", "store", "all"] {
             let configuration = configuration()
             if ["request", "all"].contains(credentials) {
@@ -202,8 +212,6 @@ struct WindowsSessionPoolTests {
             #expect(pooled.isSubset(of: today), "\(credentials): extra \(pooled.subtracting(today))")
             #expect(pooled == today, "\(credentials): missing \(today.subtracting(pooled))")
         }
-        let free = try await everyPlaceIsFree()
-        #expect(free)
     }
 
     @Test func redirectWithinAnOriginStaysInItsSession() async throws {
@@ -298,10 +306,8 @@ struct WindowsSessionPoolTests {
             }
             let free = try await everyPlaceIsFree()
             #expect(free)
-            if StreamingSessions.closesIdleSessions {
-                let closed = try await eventually { pool.diagnostics.sessions == 0 && pool.diagnostics.closing == 0 }
-                #expect(closed)
-            }
+            let closed = try await eventually { pool.diagnostics.sessions == 0 && pool.diagnostics.closing == 0 }
+            #expect(closed)
         }
     }
 }

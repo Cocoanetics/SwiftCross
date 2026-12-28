@@ -23,16 +23,15 @@ final class StreamingSessionPoolTests: XCTestCase {
         private var reported: [(session: Session, closed: @Sendable () -> Void)] = []
         private(set) var pool: StreamingSessionPool<Session>!
 
-        init(closes: Bool = true) {
-            let closer: StreamingSessionPool<Session>.Closer = { [unowned self] session, closed in
-                lock.withLock { reported.append((session, closed)) }
-            }
+        init() {
             pool = StreamingSessionPool(
                 clock: { [unowned self] in lock.withLock { time } },
                 schedule: { [unowned self] delay, run in
                     lock.withLock { work.append((time + delay, run)) }
                 },
-                close: closes ? closer : nil
+                close: { [unowned self] session, closed in
+                    lock.withLock { reported.append((session, closed)) }
+                }
             )
         }
 
@@ -201,14 +200,6 @@ final class StreamingSessionPoolTests: XCTestCase {
         current.release()
     }
 
-    func testWithoutACloserEverySessionIsKept() {
-        let bench = Bench(closes: false)
-        (0..<20).map { bench.lease("\($0)") }.forEach { $0.release() }
-        bench.advance(10_000)
-        XCTAssertEqual(bench.pool.diagnostics.sessions, 20)
-        XCTAssertEqual(bench.scheduled, 0)
-    }
-
     func testRepeatedUseDoesNotPileUpSweeps() {
         let bench = Bench()
         for _ in 0..<1_000 {
@@ -285,7 +276,8 @@ final class StreamingSessionPoolTests: XCTestCase {
         proposed.httpBody = Data("secret".utf8)
         proposed.timeoutInterval = 7
         proposed.setValue("Bearer token", forHTTPHeaderField: "Authorization")
-        let next = StreamingRedirect.request(following: proposed)
+        var redirects = StreamingRedirect()
+        let next = redirects.request(following: proposed)
         XCTAssertEqual(next.url, proposed.url)
         XCTAssertEqual(next.httpMethod, "POST")
         XCTAssertNil(next.httpBody)
@@ -295,8 +287,27 @@ final class StreamingSessionPoolTests: XCTestCase {
         XCTAssertEqual(next.value(forHTTPHeaderField: "Content-Type"), "application/x-www-form-urlencoded")
 
         proposed.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        XCTAssertEqual(StreamingRedirect.request(following: proposed).value(forHTTPHeaderField: "Content-Type"),
-                       "application/json")
+        redirects = StreamingRedirect()
+        let typed = redirects.request(following: proposed)
+        XCTAssertEqual(typed.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        var get = typed
+        get.httpMethod = "GET"
+        XCTAssertEqual(redirects.adjusted(get).value(forHTTPHeaderField: "Content-Type"), "application/json",
+                       "the caller's own type stays")
+    }
+
+    func testAddedContentTypeEndsWithThePost() {
+        var proposed = URLRequest(url: URL(string: "https://destination.example")!)
+        proposed.httpMethod = "POST"
+        proposed.httpBody = Data("body".utf8)
+        var redirects = StreamingRedirect()
+        var next = redirects.request(following: redirects.adjusted(proposed))
+        // Another 307: still a POST.
+        next = redirects.request(following: redirects.adjusted(next))
+        XCTAssertEqual(next.value(forHTTPHeaderField: "Content-Type"), "application/x-www-form-urlencoded")
+        // A 302: Foundation proposes a GET with the same headers.
+        next.httpMethod = "GET"
+        XCTAssertNil(redirects.adjusted(next).value(forHTTPHeaderField: "Content-Type"))
     }
 
     func testRedirectAddsNoCookiesAndLeavesTheCallersConfigurationAlone() {

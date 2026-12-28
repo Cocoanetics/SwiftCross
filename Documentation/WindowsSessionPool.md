@@ -196,10 +196,24 @@ First five settings: Swift 6.4.2, curl 8.9.1, `windows-2025-vs2026` image 202612
   limits and closed up to 211 sessions per process.
 - The most sessions open at once were 80 per process, in `redirect`.
 
+Requests with a delegate, 90 processes per side in six jobs per setting, same
+toolchain, image and day, [run 52289273770]:
+
+| Setting | Crashed, Foundation | Crashed, pool | Lost replies, Foundation | Lost replies, pool |
+| --- | ---: | ---: | ---: | ---: |
+| `refuse` | 49 of 90 | 0 of 90 | 227 of 196,800 (0.12 %) | 610 of 432,000 (0.14 %) |
+| `early` | 0 of 90 | 0 of 90 | 0 of 432,000 | 0 of 432,000 |
+
+Every pool process finished without another error and gave back every place.
+
 What the figures don't show:
 
 - **Crash rate:** no crash in 30 processes still allows a true rate of up to
   about 10 % per setting.
+- **`refuse`:** no crash in 90 processes still allows a true rate of up to about
+  3 %.
+- **`early`:** Foundation alone didn't crash either. This shows that ending early
+  does no harm in the pool, not that the pool prevents a crash there.
 - **`one`:** only 1 of 30 processes crashed without the pool, against 22 of 30 in
   the prototype's measurement. The cause is not known, so this setting says
   little about the pool this time.
@@ -208,6 +222,7 @@ What the figures don't show:
 - **TLS:** the test server speaks plain HTTP. Closing sessions with TLS
   connections was not measured.
 
+[run 52289273770]: https://github.com/Cocoanetics/SwiftCross/actions/runs/52289273770
 [run 52224810753]: https://github.com/Cocoanetics/SwiftCross/actions/runs/52224810753
 [SwiftMCP #465]: https://github.com/Cocoanetics/SwiftMCP/issues/465
 [SwiftMCP #471]: https://github.com/Cocoanetics/SwiftMCP/issues/471

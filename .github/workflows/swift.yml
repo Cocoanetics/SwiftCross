@@ -94,32 +94,6 @@ jobs:
       - name: Test (Windows)
         run: swift test -v --skip-build --no-parallel
 
-  # TEMPORARY (#15): dropped before this pull request leaves draft.
-  measure-windows:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        setting: [refuse, early]
-        shard: [1, 2, 3, 4, 5, 6]
-    steps:
-      - uses: actions/checkout@v6
-      - name: Setup Swift
-        uses: SwiftyLab/setup-swift@latest
-        with:
-          swift-version: "6.4.2"
-      - name: Build
-        run: swift build --build-tests
-      - name: Measure
-        env:
-          SWIFTCROSS_POOL_MEASURE: ${{ matrix.setting }}
-          SWIFTCROSS_POOL_MEASURE_PROCESSES: "15"
-        run: swift test --skip-build --no-parallel --filter WindowsSessionPoolMeasurement
-      - name: Test
-        if: always()
-        run: swift test --skip-build --no-parallel
-
   build-android:
     # Full build + unit-test run on the Android emulator. SwiftCross is pure
     # Swift with no C dependencies and no executable targets, so the XCTest

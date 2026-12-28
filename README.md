@@ -74,6 +74,26 @@ for try await line in bytes.lines {
 }
 ```
 
+`bytes(for:delegate:)` and `bytes(from:delegate:)` ask a delegate about each
+redirect and tell it when the request has really ended. `bytes.task.cancel()`
+ends a request early.
+
+```swift
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)   // the 3xx response is returned
+    }
+}
+let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects())
+```
+
+Three things differ from Apple platforms: the end is reported by
+`didCompleteWithError` instead of `didFinishCollecting`, authentication
+challenges don't reach the delegate, and a delegate on the session itself is only
+used if you pass it. The documentation comment lists the rest.
+
 ### `UTType`
 
 A minimal stand-in for `UniformTypeIdentifiers.UTType` covering the

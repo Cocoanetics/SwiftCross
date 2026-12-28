@@ -54,10 +54,12 @@ There is a 60-second child limit and 22-minute launch budget; an incomplete samp
 must be reported as incomplete rather than extrapolated.
 
 This draft changes only the Windows toolchain selection to Swift 6.4.2. The
-measurement calls CFURLSessionCurlVersionString in the loaded FoundationNetworking
-DLL to print its linked curl version, rather than scanning binary strings or
-invoking the runner's unrelated curl.exe. It requires the runtime to identify
-libcurl/8.9.1.
+measurement first tries CFURLSessionCurlVersionString in the loaded
+FoundationNetworking DLL. When Windows internalizes that entry point, it reports
+whether that same DLL contains the exact null-terminated 8.9.1 version literal
+and a libcurl marker. This fallback is explicitly labeled embedded binary
+evidence, not a runtime API result. The runner's unrelated curl.exe is not used.
+An identification mismatch records a test failure but does not prevent sampling.
 Record the actual toolchain, DLL identification and runner image from the job log.
 Do not claim a matching reproduction if these differ. Save the Windows job log
 before cancelling other jobs in a run started solely for this measurement.

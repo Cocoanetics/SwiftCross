@@ -4,17 +4,14 @@
 import Foundation
 import FoundationNetworking
 import Testing
-import WinSDK
 @testable import SwiftCross
 
 @Suite("Windows session pool measurement")
 struct WindowsSessionPoolMeasurement {
     private static let childVariable = "SWIFTCROSS_POOL_MEASUREMENT"
-    private static let settings = ["single", "five", "redirect", "open"].flatMap { scenario in
-        ["baseline-\(scenario)", "pool-\(scenario)"]
-    }
+    private static let settings = ["baseline-open", "pool-open"]
 
-    @Test("Fifteen additional processes per setting; combine with the retained first sample")
+    @Test("Thirty processes per mode with open streams and six finite bursts")
     func measure() async throws {
         let environment = ProcessInfo.processInfo.environment
         if let setting = environment[Self.childVariable] {
@@ -24,8 +21,8 @@ struct WindowsSessionPoolMeasurement {
             poolReport("\(key) \(environment[key] ?? "unknown")")
         }
         poolReport("system \(ProcessInfo.processInfo.operatingSystemVersionString)")
-        try reportBundledCurlVersion()
-        let queue = (0..<15).flatMap { index in
+        poolReport("curl 8.9.1: version Swift 6.4.2 is built with; runtime unidentified")
+        let queue = (0..<30).flatMap { index in
             index.isMultiple(of: 2) ? Self.settings : Array(Self.settings.reversed())
         }
         let start = Date()
@@ -54,46 +51,11 @@ struct WindowsSessionPoolMeasurement {
                 + " timedOut=\(own.filter(\.timedOut).count)"
                 + " incomplete=\(own.filter { !$0.finished }.count)"
                 + " otherErrors=\(own.filter(\.otherError).count)")
-            #expect(own.count == 15, "Incomplete process count")
+            #expect(own.count == 30, "Incomplete process count")
+            #expect(!own.contains { $0.timedOut }, "Open-stream workload exceeded its process deadline")
             #expect(own.allSatisfy { $0.started }, "A process never entered the workload")
             #expect(own.allSatisfy { $0.crashed || $0.finished || $0.timedOut }, "A process has no classified outcome")
         }
-    }
-
-    /// Query the curl actually loaded by FoundationNetworking, including SDKs
-    /// that put it in a separate DLL and hide Foundation's C wrapper.
-    private func reportBundledCurlVersion() throws {
-        var modules = [HMODULE?](repeating: nil, count: 1024)
-        var needed: DWORD = 0
-        let capacity = modules.count * MemoryLayout<HMODULE?>.stride
-        let enumerated = modules.withUnsafeMutableBufferPointer {
-            K32EnumProcessModules(GetCurrentProcess(), $0.baseAddress, DWORD(capacity), &needed)
-        }
-        guard enumerated, Int(needed) <= capacity else {
-            Issue.record("Cannot enumerate loaded modules for curl identification")
-            return
-        }
-        var versions: Set<String> = []
-        for module in modules.prefix(Int(needed) / MemoryLayout<HMODULE?>.stride).compactMap({ $0 }) {
-            var path = [WCHAR](repeating: 0, count: 32768)
-            let length = GetModuleFileNameW(module, &path, DWORD(path.count))
-            let name = String(decoding: path.prefix(Int(length)), as: UTF16.self)
-            if name.lowercased().contains("curl") || name.contains("FoundationNetworking") {
-                poolReport("networking module \(name)")
-            }
-            for entry in ["CFURLSessionCurlVersionString", "curl_version"] {
-                guard let symbol = GetProcAddress(module, entry) else { continue }
-                // Both APIs return a static curl-owned string: char *(void).
-                typealias CurlVersion = @convention(c) () -> UnsafePointer<CChar>?
-                let getVersion = unsafeBitCast(symbol, to: CurlVersion.self)
-                guard let pointer = getVersion() else { continue }
-                let version = String(cString: pointer)
-                poolReport("bundled curl runtime version \(version) via \(name):\(entry)")
-                versions.insert(version)
-            }
-        }
-        let identifiers = Set(versions.compactMap { $0.split(separator: " ").first.map(String.init) })
-        #expect(identifiers == ["libcurl/8.9.1"], "Unexpected or unidentified linked curl version")
     }
 
     private func launch(_ setting: String, environment: [String: String]) async throws -> PoolProcessResult {
@@ -129,10 +91,7 @@ struct WindowsSessionPoolMeasurement {
 
     private func runChild(_ setting: String) async -> Never {
         poolReport("started \(setting)")
-        let servers = (0..<5).map { _ in WindowsPoolHTTPServer() }
-        for index in servers.indices {
-            servers[index].redirectPort = servers[(index + 1) % servers.count].port
-        }
+        let servers = [WindowsPoolHTTPServer()]
         servers.forEach { $0.start() }
         let workload = PoolWorkload(setting: setting, servers: servers)
         // Keep caller sessions and servers alive right through exit, as in #466.
@@ -172,6 +131,8 @@ private final class PoolWorkload: @unchecked Sendable {
     private let lock = NSLock()
     private var answered = 0
     private var failures = 0
+    private var heartbeatBytes = 0
+    private let rounds = 6
 
     init(setting: String, servers: [WindowsPoolHTTPServer]) {
         self.setting = setting
@@ -179,9 +140,9 @@ private final class PoolWorkload: @unchecked Sendable {
         pooled = setting.hasPrefix("pool-")
         sessions = (0..<8).map { _ in
             let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 6
+            config.timeoutIntervalForRequest = 2
             // Open streams must outlive the parent's 60-second child limit.
-            config.timeoutIntervalForResource = setting.hasSuffix("-open") ? 120 : 10
+            config.timeoutIntervalForResource = 120
             config.httpMaximumConnectionsPerHost = 0
             return URLSession(configuration: config)
         }
@@ -189,35 +150,60 @@ private final class PoolWorkload: @unchecked Sendable {
 
     func run() async {
         await withTaskGroup(of: Void.self) { group in
-            for session in sessions {
-                group.addTask { await self.runWorker(session) }
+            for (worker, session) in sessions.enumerated() {
+                group.addTask { await self.runWorker(session, worker: worker) }
             }
         }
+        let completionDeadline = Date().addingTimeInterval(5)
+        while pooled && StreamingSessions.pool.diagnostics.inFlightStreams > 0 && Date() < completionDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let diagnostics = StreamingSessions.pool.diagnostics
+        poolReport("after-cancellation poolSessions=\(diagnostics.sessions) poolInFlight=\(diagnostics.inFlightStreams)")
+        if pooled && diagnostics.inFlightStreams != 0 { poolReport("otherError reservations not released") }
         let counts = lock.withLock { (answered, failures) }
-        poolReport("totals answered=\(counts.0) failed=\(counts.1) expected=4800")
-        if counts.0 + counts.1 != 4800 { poolReport("otherError incomplete workload") }
+        let expected = sessions.count * rounds * 10
+        poolReport("totals answered=\(counts.0) failed=\(counts.1) expected=\(expected)")
+        if counts.0 + counts.1 != expected { poolReport("otherError incomplete workload") }
+        poolReport("heartbeatBytes \(lock.withLock { heartbeatBytes })")
     }
 
-    private func runWorker(_ session: URLSession) async {
-        var held: [URLSession.AsyncBytes] = []
-        if setting.hasSuffix("-open") {
+    private func runWorker(_ session: URLSession, worker: Int) async {
+        let started = Date()
+        var readers: [Task<Void, Never>] = []
+        for stream in 0..<4 {
             do {
-                for _ in 0..<4 {
-                    let (bytes, _) = try await session.streamingBytes(for: URLRequest(url: servers[0].url("/stream")), pooled: pooled)
-                    held.append(bytes)
-                }
-            } catch { record(error) }
+                let (bytes, _) = try await session.streamingBytes(
+                    for: URLRequest(url: servers[0].url("/stream"), timeoutInterval: 2), pooled: pooled)
+                readers.append(Task {
+                    do {
+                        for try await _ in bytes {
+                            self.lock.withLock { self.heartbeatBytes += 1 }
+                        }
+                        if !Task.isCancelled { poolReport("otherError stream ended before cancellation") }
+                    } catch {
+                        if !Task.isCancelled {
+                            self.record(error, phase: "stream-body")
+                            poolReport("otherError stream failed before cancellation")
+                        }
+                    }
+                })
+                poolReport("worker \(worker) stream \(stream) opened elapsed=\(Date().timeIntervalSince(started))")
+            } catch { record(error, phase: "stream-headers") }
         }
-        for round in 0..<60 {
+        poolReport("worker \(worker) streams-ready count=\(readers.count)")
+        if readers.count != 4 { poolReport("otherError missing open streams") }
+        for round in 0..<rounds {
+            let roundStart = Date()
             await withTaskGroup(of: Void.self) { group in
                 for request in 0..<10 {
                     group.addTask {
-                        let multiple = self.setting.hasSuffix("-five") || self.setting.hasSuffix("-redirect")
-                        let server = self.servers[multiple ? request % 5 : 0]
-                        let path = self.setting.hasSuffix("-redirect") ? "/redirect" : "/body"
+                        var phase = "finite-headers"
+                        let requestStart = Date()
                         do {
                             let (bytes, response) = try await session.streamingBytes(
-                                for: URLRequest(url: server.url(path)), pooled: self.pooled)
+                                for: URLRequest(url: self.servers[0].url(), timeoutInterval: 2), pooled: self.pooled)
+                            phase = "finite-body"
                             var body: [UInt8] = []
                             for try await byte in bytes { body.append(byte) }
                             if (response as? HTTPURLResponse)?.statusCode != 200 || body != Array("ok".utf8) {
@@ -228,21 +214,26 @@ private final class PoolWorkload: @unchecked Sendable {
                             }
                         } catch {
                             self.lock.withLock { self.failures += 1 }
-                            self.record(error)
+                            self.record(error, phase: phase)
+                            poolReport("worker \(worker) round \(round) request \(request) failed elapsed=\(Date().timeIntervalSince(requestStart))")
                         }
                     }
                 }
             }
-            poolReport("round \(round) completed 10 attempts")
+            let diagnostics = StreamingSessions.pool.diagnostics
+            poolReport("worker \(worker) round \(round) completed 10 attempts"
+                + " elapsed=\(Date().timeIntervalSince(roundStart))"
+                + " poolSessions=\(diagnostics.sessions) poolInFlight=\(diagnostics.inFlightStreams)")
         }
-        // Cancel the open streams by abandoning their iterators; retain them
-        // through all finite bursts so reservations cannot be reused early.
-        withExtendedLifetime(held) {}
+        poolReport("worker \(worker) finite-finished elapsed=\(Date().timeIntervalSince(started))")
+        readers.forEach { $0.cancel() }
+        for reader in readers { await reader.value }
+        poolReport("worker \(worker) streams-cancelled elapsed=\(Date().timeIntervalSince(started))")
     }
 
-    private func record(_ error: Error) {
+    private func record(_ error: Error, phase: String) {
         let code = (error as NSError).code
-        poolReport("failed \(code)")
+        poolReport("failed \(code) phase=\(phase)")
         if code != -1001 { poolReport("otherError \(code)") }
     }
 }

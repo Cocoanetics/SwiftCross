@@ -166,7 +166,8 @@ private final class PoolWorkload: @unchecked Sendable {
         sessions = (0..<8).map { _ in
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 6
-            config.timeoutIntervalForResource = 10
+            // Open streams must outlive the parent's 60-second child limit.
+            config.timeoutIntervalForResource = setting.hasSuffix("-open") ? 120 : 10
             config.httpMaximumConnectionsPerHost = 0
             return URLSession(configuration: config)
         }

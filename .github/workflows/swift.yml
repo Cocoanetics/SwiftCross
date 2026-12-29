@@ -20,11 +20,12 @@ jobs:
 
   build-macos:
     # GitHub first. MC opts in one job on one retry of this run.
+    # The scoped variable must contain the matching runner label.
     runs-on: >-
       ${{ github.run_attempt != '1' &&
           ((github.event_name == 'push' && github.ref_type == 'branch') ||
            (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
-          vars[format('MC_TART_BUILD_MACOS_{0}_{1}', github.run_id, github.run_attempt)] == github.sha &&
+          vars[format('MC_TART_BUILD_MACOS_{0}_{1}', github.run_id, github.run_attempt)] == format('mc-tart-build-macos-{0}-{1}', github.run_id, github.run_attempt) &&
           format('mc-tart-build-macos-{0}-{1}', github.run_id, github.run_attempt) ||
           'macos-latest' }}
     timeout-minutes: 15
@@ -53,11 +54,12 @@ jobs:
     # device isn't always present), and the actual test *run* happens on the
     # macOS leg, which exercises identical Darwin Foundation behaviour.
     # GitHub first. MC opts in one job on one retry of this run.
+    # The scoped variable must contain the matching runner label.
     runs-on: >-
       ${{ github.run_attempt != '1' &&
           ((github.event_name == 'push' && github.ref_type == 'branch') ||
            (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
-          vars[format('MC_TART_BUILD_IOS_{0}_{1}', github.run_id, github.run_attempt)] == github.sha &&
+          vars[format('MC_TART_BUILD_IOS_{0}_{1}', github.run_id, github.run_attempt)] == format('mc-tart-build-ios-{0}-{1}', github.run_id, github.run_attempt) &&
           format('mc-tart-build-ios-{0}-{1}', github.run_id, github.run_attempt) ||
           'macos-latest' }}
     timeout-minutes: 20
